@@ -15,6 +15,9 @@ from data_connectors.inventory_service import (
     get_transferred_package_ids,
     get_variant_transfer_summary,
 )
+from services.warehouse_transfer_odoo import OdooWarehouseGateway
+from services.warehouse_transfer_service import WarehouseTransferService
+from tools.warehouse_transfer_ui import render_warehouse_transfer_workflow
 import utils.forecast_utils as fu
 
 output_cols = od.build_fields("""tmpl_id
@@ -303,3 +306,13 @@ if st.session_state.get("selected_packages"):
         if st.button("Vider la sélection de colis"):
             st.session_state["selected_packages"] = {}
             st.rerun()
+
+# Odoo warehouse transfer workflow wiring
+odoo_cache_transfer = init_odoo_cache()
+gateway = OdooWarehouseGateway(odoo_cache_transfer)
+transfer_service = WarehouseTransferService(gateway)
+render_warehouse_transfer_workflow(
+    st.session_state["selected_packages"],
+    transfer_service,
+    st.session_state,
+)

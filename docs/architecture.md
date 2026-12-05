@@ -28,7 +28,8 @@ picking keeps an older id and would be invisible to an id cursor.
                        │        ▼                                            │
                        │  data_connectors/                                   │
                        │   ├─ InventoryService  (masterdata, stock quants)   │
-                       │   └─ SalesService      (trends + projections)       │
+                       │   ├─ SalesService      (trends + projections)       │
+                       │   └─ WarehouseTransferService (gateway/preflight)   │
                        │        │                ▲                           │
    MongoDB raw-data ──▶│        ▼                │ compute_projections       │
    sales history       │  services/ReportBuilder │ (ProjectionStrategy)      │
@@ -41,6 +42,8 @@ picking keeps an older id and would be invisible to an id cursor.
    MCP memory_query ──▶│  supplier delivery details (tools/history.py)       │
                        │                                                     │
    Odoo (write) ◀──────│  create_purchase_order() → purchase.order           │
+                       │  OdooWarehouseGateway / WarehouseTransferService    │
+                       │  (stock.picking transfer & assignment)              │
                        └────────────────────────────────────────────────────┘
 ```
 

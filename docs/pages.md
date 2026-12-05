@@ -138,9 +138,14 @@ The end-to-end replenishment page:
 ### Ext. Warehouses
 
 Same reporting flow as the Order Assistant but for products stored in **external
-warehouses**, using `WarehouseItemsProjection` (cold/frozen suppliers, categories
+warehouses** (`LGS`, `RDT`), using `WarehouseItemsProjection` (cold/frozen suppliers, categories
 `FRAIS`/`SURGELES`). Produces `rapport_stocks_surg.xlsx` and a per-supplier drill-down
-table. This page is report-only — it does not create purchase orders.
+table.
+
+In addition to reporting, the page includes an interactive **Transferts Odoo** workflow to transfer selected warehouse packages into main sales stock:
+1. **Selection & preflight** — choose orderable packages from LGS or RDT quants (excluding those already in transit), review the transfer parameters via a two-step preflight workflow.
+2. **Two-step transfer flow** — preflight inspects stock and validates picking types, exact quant source location, picking-type destination (`s/s/2_/Froid`), one picking per warehouse, full reservation without validation (`assigned`/Ready status with `result_package_id`), recovery behavior for pending pickings, and single-operator / single-quant assumptions.
+3. **Execution & recovery** — confirm creation, creating reserved pickings in Odoo, automatically clearing successfully transferred packages from selection and active cache, and retaining results for audit/recovery.
 
 ### Banking (Import Banking)
 
