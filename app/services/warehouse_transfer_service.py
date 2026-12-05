@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from typing import Mapping, Sequence, Protocol
+from typing import Mapping, Sequence, Protocol, Any
 from collections import defaultdict
 
 from services.warehouse_config import WAREHOUSE_PICKING_TYPES, picking_type_ids
@@ -164,6 +164,69 @@ def common_source_location(location_ids: Sequence[int], locations: Mapping[int, 
     return common
 
 
+def unwrap(val: Any) -> Any:
+    if isinstance(val, (list, tuple)) and len(val) > 0:
+        return val[0]
+    if val is False:
+        return None
+    return val
+
+
+def verify_snapshot(snapshot: dict, request: WarehouseTransferRequest) -> tuple[bool, str | None]:
+    state = snapshot.get('state')
+    if state != 'assigned':
+        return False, f"État du picking invalide ou non réservé : {state} (attendu : assigned)"
+    
+    req_lines = request.lines
+    snap_lines = snapshot.get('move_lines', [])
+    
+    if len(snap_lines) != len(req_lines):
+        return False, f"Nombre de lignes incohérent (attendu : {len(req_lines)}, trouvé : {len(snap_lines)})"
+
+    req_sorted = sorted(req_lines, key=lambda l: (l.package_id, l.quant_id, l.product_id))
+    
+    normalized_snap = []
+    for sl in snap_lines:
+        pkg_id = unwrap(sl.get('package_id'))
+        prod_id = unwrap(sl.get('product_id'))
+        uom_id = unwrap(sl.get('product_uom_id') or sl.get('product_uom'))
+        loc_id = unwrap(sl.get('location_id'))
+        dest_id = unwrap(sl.get('location_dest_id'))
+        lot_id = unwrap(sl.get('lot_id'))
+        if lot_id == 0 or lot_id is False:
+            lot_id = None
+        qty = float(sl.get('quantity', 0.0))
+        quant_id = unwrap(sl.get('quant_id')) if 'quant_id' in sl else None
+        normalized_snap.append({
+            'package_id': pkg_id,
+            'product_id': prod_id,
+            'uom_id': uom_id,
+            'location_id': loc_id,
+            'location_dest_id': dest_id,
+            'lot_id': lot_id,
+            'quantity': qty,
+            'quant_id': quant_id,
+        })
+    
+    snap_sorted = sorted(normalized_snap, key=lambda l: (l['package_id'], l['quant_id'] if l['quant_id'] is not None else 0, l['product_id']))
+
+    for r_line, s_line in zip(req_sorted, snap_sorted):
+        if r_line.package_id != s_line['package_id']:
+            return False, f"Colis discordant (attendu : {r_line.package_id}, trouvé : {s_line['package_id']})"
+        if r_line.product_id != s_line['product_id']:
+            return False, f"Produit discordant (attendu : {r_line.product_id}, trouvé : {s_line['product_id']})"
+        if r_line.uom_id != s_line['uom_id']:
+            return False, f"UoM discordante (attendu : {r_line.uom_id}, trouvé : {s_line['uom_id']})"
+        if r_line.source_location_id != s_line['location_id']:
+            return False, f"Emplacement source discordant (attendu : {r_line.source_location_id}, trouvé : {s_line['location_id']})"
+        if r_line.quantity != s_line['quantity']:
+            return False, f"Quantité discordante (attendu : {r_line.quantity}, trouvé : {s_line['quantity']})"
+        if r_line.lot_id != s_line['lot_id']:
+            return False, f"Lot discordant (attendu : {r_line.lot_id}, trouvé : {s_line['lot_id']})"
+
+    return True, None
+
+
 class WarehouseTransferService:
     def __init__(self, gateway: WarehouseTransferGateway):
         self.gateway = gateway
@@ -283,3 +346,249 @@ class WarehouseTransferService:
                 )
             )
         return reviews
+
+    def execute(self, requests: Sequence[WarehouseTransferRequest]) -> list[TransferResult]:
+        reviews = self.preflight(requests)
+        review_map = {r.warehouse: r for r in reviews}
+        results = []
+
+        for req in requests:
+            review = review_map.get(req.warehouse)
+            if not review or review.blocked:
+                err_msg = ", ".join(review.issues) if review else "Entrepôt bloqué ou non pré-validé."
+                results.append(TransferResult(
+                    warehouse=req.warehouse,
+                    success=False,
+                    error=err_msg
+                ))
+                continue
+
+            picking_id = None
+            picking_name = None
+            try:
+                existing = self.gateway.find_pickings_by_origin(req.origin)
+                active_existing = [p for p in existing if p.get('state') not in ['done', 'cancel']]
+                done_cancel_existing = [p for p in existing if p.get('state') in ['done', 'cancel']]
+
+                if done_cancel_existing and not active_existing:
+                    results.append(TransferResult(
+                        warehouse=req.warehouse,
+                        success=False,
+                        picking_id=done_cancel_existing[0].get('id'),
+                        picking_name=done_cancel_existing[0].get('name'),
+                        state=done_cancel_existing[0].get('state'),
+                        error="Le picking associé est déjà validé ou annulé, révision requise."
+                    ))
+                    continue
+
+                if len(active_existing) > 1:
+                    results.append(TransferResult(
+                        warehouse=req.warehouse,
+                        success=False,
+                        error="Plusieurs pickings actifs trouvés pour la même origine."
+                    ))
+                    continue
+
+                if active_existing:
+                    pick_data = active_existing[0]
+                    picking_id = pick_data.get('id')
+                    picking_name = pick_data.get('name')
+                    
+                    snapshot = self.gateway.get_picking_snapshot(picking_id)
+                    state = snapshot.get('state')
+
+                    if state == 'done' or state == 'cancel':
+                        results.append(TransferResult(
+                            warehouse=req.warehouse,
+                            success=False,
+                            picking_id=picking_id,
+                            picking_name=picking_name,
+                            state=state,
+                            error="Le picking associé est déjà validé ou annulé, révision requise."
+                        ))
+                        continue
+
+                    if state == 'assigned':
+                        ok, err = verify_snapshot(snapshot, req)
+                        results.append(TransferResult(
+                            warehouse=req.warehouse,
+                            success=ok,
+                            picking_id=picking_id,
+                            picking_name=picking_name,
+                            state=state,
+                            error=err
+                        ))
+                        continue
+
+                    # Draft or confirmed recovery
+                    existing_moves = snapshot.get('moves', [])
+                    move_groups = defaultdict(list)
+                    for line in req.lines:
+                        key = (line.product_id, line.source_location_id, line.uom_id)
+                        move_groups[key].append(line)
+
+                    move_map = {}
+                    for m in existing_moves:
+                        prod = unwrap(m.get('product_id'))
+                        loc = unwrap(m.get('location_id'))
+                        uom = unwrap(m.get('product_uom'))
+                        k = (prod, loc, uom)
+                        if k in move_groups:
+                            move_map[k] = m.get('id')
+
+                    missing_move_values = []
+                    missing_move_keys = []
+                    for key, lines_in_group in move_groups.items():
+                        if key not in move_map:
+                            product_id, src_loc_id, uom_id = key
+                            summed_qty = sum(l.quantity for l in lines_in_group)
+                            missing_move_values.append({
+                                'name': lines_in_group[0].product_name,
+                                'product_id': product_id,
+                                'product_uom_qty': summed_qty,
+                                'product_uom': uom_id,
+                                'location_id': src_loc_id,
+                                'location_dest_id': review.destination_location_id,
+                                'picking_id': picking_id,
+                                'procure_method': 'make_to_stock',
+                            })
+                            missing_move_keys.append(key)
+
+                    if missing_move_values:
+                        new_mids = self.gateway.create_moves(missing_move_values)
+                        for k, mid in zip(missing_move_keys, new_mids):
+                            move_map[k] = mid
+
+                    if state == 'draft':
+                        self.gateway.confirm_picking(picking_id)
+
+                    existing_lines = snapshot.get('move_lines', [])
+                    existing_pkgs = {unwrap(el.get('package_id')) for el in existing_lines if el.get('package_id')}
+                    req_pkgs = {l.package_id for l in req.lines}
+
+                    if existing_pkgs - req_pkgs:
+                        results.append(TransferResult(
+                            warehouse=req.warehouse,
+                            success=False,
+                            picking_id=picking_id,
+                            picking_name=picking_name,
+                            state=state,
+                            error="Les lignes existantes du picking ne correspondent pas à la demande (colis en trop)."
+                        ))
+                        continue
+
+                    missing_line_values = []
+                    for line in req.lines:
+                        if line.package_id not in existing_pkgs:
+                            key = (line.product_id, line.source_location_id, line.uom_id)
+                            move_id = move_map.get(key)
+                            missing_line_values.append({
+                                'move_id': move_id,
+                                'picking_id': picking_id,
+                                'quant_id': line.quant_id,
+                                'product_id': line.product_id,
+                                'quantity': line.quantity,
+                                'product_uom_id': line.uom_id,
+                                'location_id': line.source_location_id,
+                                'location_dest_id': review.destination_location_id,
+                                'package_id': line.package_id,
+                                'result_package_id': line.package_id,
+                                'lot_id': line.lot_id if line.lot_id is not None else False,
+                            })
+
+                    if missing_line_values:
+                        self.gateway.create_move_lines(missing_line_values)
+
+                    self.gateway.assign_picking(picking_id)
+                    final_snapshot = self.gateway.get_picking_snapshot(picking_id)
+                    ok, err = verify_snapshot(final_snapshot, req)
+                    results.append(TransferResult(
+                        warehouse=req.warehouse,
+                        success=ok,
+                        picking_id=picking_id,
+                        picking_name=final_snapshot.get('name') or picking_name,
+                        state=final_snapshot.get('state'),
+                        error=err
+                    ))
+
+                else:
+                    loc_ids = [l.source_location_id for l in req.lines]
+                    locations_list = self.gateway.get_locations(loc_ids)
+                    locations_map = {loc['id']: loc for loc in locations_list}
+                    common_src = common_source_location(loc_ids, locations_map) or (loc_ids[0] if loc_ids else False)
+
+                    picking_id = self.gateway.create_picking({
+                        'picking_type_id': req.picking_type_id,
+                        'location_id': common_src,
+                        'location_dest_id': review.destination_location_id,
+                        'origin': req.origin,
+                    })
+
+                    move_groups = defaultdict(list)
+                    for line in req.lines:
+                        key = (line.product_id, line.source_location_id, line.uom_id)
+                        move_groups[key].append(line)
+
+                    move_values = []
+                    group_keys = []
+                    for key, lines_in_group in move_groups.items():
+                        product_id, src_loc_id, uom_id = key
+                        summed_qty = sum(l.quantity for l in lines_in_group)
+                        move_values.append({
+                            'name': lines_in_group[0].product_name,
+                            'product_id': product_id,
+                            'product_uom_qty': summed_qty,
+                            'product_uom': uom_id,
+                            'location_id': src_loc_id,
+                            'location_dest_id': review.destination_location_id,
+                            'picking_id': picking_id,
+                            'procure_method': 'make_to_stock',
+                        })
+                        group_keys.append(key)
+
+                    move_ids = self.gateway.create_moves(move_values)
+                    move_map = {k: mid for k, mid in zip(group_keys, move_ids)}
+
+                    self.gateway.confirm_picking(picking_id)
+
+                    line_values = []
+                    for line in req.lines:
+                        key = (line.product_id, line.source_location_id, line.uom_id)
+                        move_id = move_map[key]
+                        line_values.append({
+                            'move_id': move_id,
+                            'picking_id': picking_id,
+                            'quant_id': line.quant_id,
+                            'product_id': line.product_id,
+                            'quantity': line.quantity,
+                            'product_uom_id': line.uom_id,
+                            'location_id': line.source_location_id,
+                            'location_dest_id': review.destination_location_id,
+                            'package_id': line.package_id,
+                            'result_package_id': line.package_id,
+                            'lot_id': line.lot_id if line.lot_id is not None else False,
+                        })
+
+                    self.gateway.create_move_lines(line_values)
+                    self.gateway.assign_picking(picking_id)
+
+                    final_snapshot = self.gateway.get_picking_snapshot(picking_id)
+                    ok, err = verify_snapshot(final_snapshot, req)
+                    results.append(TransferResult(
+                        warehouse=req.warehouse,
+                        success=ok,
+                        picking_id=picking_id,
+                        picking_name=final_snapshot.get('name'),
+                        state=final_snapshot.get('state'),
+                        error=err
+                    ))
+
+            except Exception as e:
+                results.append(TransferResult(
+                    warehouse=req.warehouse,
+                    success=False,
+                    picking_id=picking_id,
+                    error=str(e)
+                ))
+
+        return results

@@ -29,6 +29,8 @@ class FakeGateway:
             38: {'id': 38, 'default_location_dest_id': [94, 's/s/1_/Froid']},
         }
         self.quants = {
+            8148: {'id': 8148, 'product_id': [101, 'Prod 1'], 'package_id': [822, 'PACK-822'], 'location_id': [103, 'LGS/Stock/Row1'], 'lot_id': [301, 'LOT-A'], 'quantity': 216.0, 'available_quantity': 216.0, 'product_uom_id': [1, 'kg']},
+            8149: {'id': 8149, 'product_id': [101, 'Prod 1'], 'package_id': [859, 'PACK-859'], 'location_id': [103, 'LGS/Stock/Row1'], 'lot_id': [301, 'LOT-A'], 'quantity': 252.0, 'available_quantity': 252.0, 'product_uom_id': [1, 'kg']},
             1001: {'id': 1001, 'product_id': [101, 'Prod 1'], 'package_id': [501, 'PACK-1'], 'location_id': [103, 'LGS/Stock/Row1'], 'lot_id': [301, 'LOT-A'], 'quantity': 10.0, 'available_quantity': 10.0, 'product_uom_id': [1, 'kg']},
             1002: {'id': 1002, 'product_id': [101, 'Prod 1'], 'package_id': [502, 'PACK-2'], 'location_id': [104, 'RDT/Stock/Row1'], 'lot_id': [302, 'LOT-B'], 'quantity': 20.0, 'available_quantity': 20.0, 'product_uom_id': [1, 'kg']},
             1003: {'id': 1003, 'product_id': [102, 'Prod 2'], 'package_id': [503, 'PACK-3'], 'location_id': [103, 'LGS/Stock/Row1'], 'lot_id': None, 'quantity': 5.0, 'available_quantity': 5.0, 'product_uom_id': [1, 'kg']},
@@ -38,20 +40,176 @@ class FakeGateway:
             104: {'id': 104, 'complete_name': 'RDT/Stock/Row1', 'location_id': [29, 'RDT/Stock']},
             28: {'id': 28, 'complete_name': 'LGS/Stock', 'location_id': False},
             29: {'id': 29, 'complete_name': 'RDT/Stock', 'location_id': False},
+            93: {'id': 93, 'complete_name': 's/s/2_/Froid'},
+            94: {'id': 94, 'complete_name': 's/s/1_/Froid'},
         }
         self.active_transfers = []
+        self.created_pickings = []
+        self.created_moves = []
+        self.created_move_lines = []
+        self.assign_calls = []
+        self.methods = []
+        self.existing_by_origin = []
+        self.snapshot_override = None
+        self.fail_create_for = None
+        self._next_pid = 900
+        self._next_mid = 5000
+        self._next_mlid = 8000
+        self.pickings_store = {}
+        self.moves_store = {}
+        self.move_lines_store = {}
 
     def get_picking_type(self, picking_type_id):
         return self.picking_types.get(picking_type_id)
 
     def get_quants(self, quant_ids):
-        return [self.quants[qid] for qid in quant_ids if qid in self.quants]
+        res = []
+        for qid in quant_ids:
+            if qid in self.quants:
+                q = self.quants[qid].copy()
+                res.append(q)
+        return res
 
     def get_locations(self, location_ids):
         return [self.locations[lid] for lid in location_ids if lid in self.locations]
 
     def find_active_package_transfers(self, package_ids, picking_type_ids):
         return self.active_transfers
+
+    def find_pickings_by_origin(self, origin: str) -> list[dict]:
+        if self.existing_by_origin:
+            return self.existing_by_origin
+        return [p for p in self.pickings_store.values() if p.get('origin') == origin]
+
+    def create_picking(self, values: dict) -> int:
+        self.methods.append('create_picking')
+        wh = 'LGS' if values.get('picking_type_id') == 14 else 'RDT'
+        if self.fail_create_for == wh:
+            raise RuntimeError(f"Échec création picking pour {wh}")
+        pid = self._next_pid
+        self._next_pid += 1
+        p = {
+            'id': pid,
+            'name': f"{wh}/OUT/{pid}",
+            'state': 'draft',
+            'origin': values.get('origin'),
+            'picking_type_id': values.get('picking_type_id'),
+            'location_id': values.get('location_id'),
+            'location_dest_id': values.get('location_dest_id'),
+            'move_ids': [],
+            'move_line_ids': [],
+        }
+        self.created_pickings.append(values)
+        self.pickings_store[pid] = p
+        return pid
+
+    def create_moves(self, values: list[dict]) -> list[int]:
+        self.methods.append('create_moves')
+        ids = []
+        for v in values:
+            mid = self._next_mid
+            self._next_mid += 1
+            self.created_moves.append(v)
+            self.moves_store[mid] = {
+                'id': mid,
+                'product_id': [v.get('product_id'), 'Prod'],
+                'product_uom_qty': v.get('product_uom_qty'),
+                'product_uom': v.get('product_uom'),
+                'location_id': v.get('location_id'),
+                'location_dest_id': v.get('location_dest_id'),
+                'state': 'draft',
+            }
+            pid = v.get('picking_id')
+            if pid in self.pickings_store:
+                self.pickings_store[pid]['move_ids'].append(mid)
+            ids.append(mid)
+        return ids
+
+    def create_move_lines(self, values: list[dict]) -> list[int]:
+        self.methods.append('create_move_lines')
+        ids = []
+        for v in values:
+            mlid = self._next_mlid
+            self._next_mlid += 1
+            self.created_move_lines.append(v)
+            self.move_lines_store[mlid] = {
+                'id': mlid,
+                'move_id': v.get('move_id'),
+                'product_id': [v.get('product_id'), 'Prod'],
+                'package_id': [v.get('package_id'), 'Pkg'],
+                'result_package_id': [v.get('result_package_id'), 'Pkg'],
+                'lot_id': [v.get('lot_id'), 'Lot'] if v.get('lot_id') else False,
+                'location_id': v.get('location_id'),
+                'location_dest_id': v.get('location_dest_id'),
+                'quantity': v.get('quantity'),
+                'product_uom_id': v.get('product_uom_id'),
+                'quant_id': v.get('quant_id'),
+                'state': 'draft',
+            }
+            pid = v.get('picking_id')
+            if pid in self.pickings_store:
+                self.pickings_store[pid]['move_line_ids'].append(mlid)
+            ids.append(mlid)
+        return ids
+
+    def confirm_picking(self, picking_id: int) -> None:
+        self.methods.append('confirm_picking')
+        if picking_id in self.pickings_store:
+            self.pickings_store[picking_id]['state'] = 'confirmed'
+
+    def assign_picking(self, picking_id: int) -> None:
+        self.methods.append('assign_picking')
+        self.assign_calls.append(picking_id)
+        if picking_id in self.pickings_store:
+            self.pickings_store[picking_id]['state'] = 'assigned'
+
+    def get_picking_snapshot(self, picking_id: int) -> dict:
+        if self.snapshot_override is not None:
+            return self.snapshot_override
+        if picking_id in self.pickings_store:
+            p = self.pickings_store[picking_id].copy()
+            moves = [self.moves_store[mid] for mid in p.get('move_ids', []) if mid in self.moves_store]
+            if not moves and p.get('moves'):
+                moves = p.get('moves')
+            move_lines = [self.move_lines_store[mlid] for mlid in p.get('move_line_ids', []) if mlid in self.move_lines_store]
+            if not move_lines and p.get('move_lines'):
+                move_lines = p.get('move_lines')
+            if not move_lines and self.created_move_lines:
+                move_lines = [{
+                    'id': 888,
+                    'package_id': [l['package_id'], 'Pkg'],
+                    'product_id': [l['product_id'], 'Prod'],
+                    'product_uom_id': l['product_uom_id'],
+                    'location_id': l['location_id'],
+                    'location_dest_id': l['location_dest_id'],
+                    'lot_id': [l['lot_id'], 'Lot'] if l.get('lot_id') else False,
+                    'quantity': l['quantity'],
+                    'quant_id': l['quant_id'],
+                } for l in self.created_move_lines]
+            p['moves'] = moves
+            p['move_lines'] = move_lines
+            return p
+        if self.existing_by_origin:
+            for p in self.existing_by_origin:
+                if p.get('id') == picking_id:
+                    cp = p.copy()
+                    if picking_id in self.pickings_store:
+                        cp['state'] = self.pickings_store[picking_id]['state']
+                        ml_list = [self.move_lines_store[mlid] for mlid in self.pickings_store[picking_id].get('move_line_ids', []) if mlid in self.move_lines_store]
+                        if ml_list:
+                            cp['move_lines'] = ml_list
+                    return cp
+        return {
+            'id': picking_id,
+            'name': f'LGS/OUT/{picking_id}',
+            'state': 'assigned',
+            'origin': 'order-assistant:warehouse:tok-1:LGS',
+            'location_id': [103, 'LGS/Stock/Row1'],
+            'location_dest_id': [93, 's/s/2_/Froid'],
+            'picking_type_id': 14,
+            'moves': [],
+            'move_lines': [],
+        }
 
 
 class TestWarehouseTransferService(unittest.TestCase):
@@ -156,6 +314,320 @@ class TestWarehouseTransferService(unittest.TestCase):
             28: {'id': 28, 'location_id': False},
         }
         self.assertEqual(common_source_location([103, 104], locations), 28)
+
+    def test_execute_creates_one_picking_per_warehouse_and_assigns(self):
+        gateway = FakeGateway()
+        service = WarehouseTransferService(gateway)
+        lgs_req = WarehouseTransferRequest(
+            warehouse='LGS',
+            picking_type_id=14,
+            lines=(
+                TransferLine(
+                    quant_id=1001,
+                    product_id=101,
+                    product_name='Prod 1',
+                    package_id=501,
+                    lot_id=301,
+                    source_location_id=103,
+                    quantity=10.0,
+                    uom_id=1,
+                    warehouse='LGS',
+                ),
+            ),
+            request_token='tok-1',
+        )
+        rdt_req = WarehouseTransferRequest(
+            warehouse='RDT',
+            picking_type_id=38,
+            lines=(
+                TransferLine(
+                    quant_id=1002,
+                    product_id=101,
+                    product_name='Prod 1',
+                    package_id=502,
+                    lot_id=302,
+                    source_location_id=104,
+                    quantity=20.0,
+                    uom_id=1,
+                    warehouse='RDT',
+                ),
+            ),
+            request_token='tok-1',
+        )
+        results = service.execute([lgs_req, rdt_req])
+        self.assertTrue(all(r.success for r in results))
+        self.assertEqual(gateway.created_pickings[0]['picking_type_id'], 14)
+        self.assertEqual(gateway.created_pickings[1]['picking_type_id'], 38)
+        self.assertEqual(gateway.assign_calls, [900, 901])
+        self.assertNotIn('button_validate', gateway.methods)
+
+    def test_execute_groups_same_product_moves_but_keeps_package_lines(self):
+        gateway = FakeGateway()
+        service = WarehouseTransferService(gateway)
+        request = WarehouseTransferRequest(
+            warehouse='LGS',
+            picking_type_id=14,
+            lines=(
+                TransferLine(
+                    quant_id=8148,
+                    product_id=101,
+                    product_name='Prod 1',
+                    package_id=822,
+                    lot_id=301,
+                    source_location_id=103,
+                    quantity=216.0,
+                    uom_id=1,
+                    warehouse='LGS',
+                ),
+                TransferLine(
+                    quant_id=8149,
+                    product_id=101,
+                    product_name='Prod 1',
+                    package_id=859,
+                    lot_id=301,
+                    source_location_id=103,
+                    quantity=252.0,
+                    uom_id=1,
+                    warehouse='LGS',
+                ),
+            ),
+            request_token='tok-2',
+        )
+        results = service.execute([request])
+        self.assertTrue(results[0].success)
+        self.assertEqual(len(gateway.created_moves), 1)
+        self.assertEqual(gateway.created_moves[0]['product_uom_qty'], 468.0)
+        self.assertEqual(len(gateway.created_move_lines), 2)
+        self.assertEqual({l['package_id'] for l in gateway.created_move_lines}, {822, 859})
+
+    def test_move_line_uses_exact_quant_and_preserves_package(self):
+        gateway = FakeGateway()
+        service = WarehouseTransferService(gateway)
+        request = WarehouseTransferRequest(
+            warehouse='LGS',
+            picking_type_id=14,
+            lines=(
+                TransferLine(
+                    quant_id=8148,
+                    product_id=101,
+                    product_name='Prod 1',
+                    package_id=822,
+                    lot_id=301,
+                    source_location_id=103,
+                    quantity=216.0,
+                    uom_id=1,
+                    warehouse='LGS',
+                ),
+            ),
+            request_token='tok-3',
+        )
+        service.execute([request])
+        line = gateway.created_move_lines[0]
+        self.assertEqual(line['quant_id'], 8148)
+        self.assertEqual(line['location_id'], 103)
+        self.assertEqual(line['location_dest_id'], 93)
+        self.assertEqual(line['package_id'], 822)
+        self.assertEqual(line['result_package_id'], 822)
+        self.assertEqual(line['quantity'], 216.0)
+        self.assertEqual(line['product_uom_id'], 1)
+
+    def test_stale_quant_fails_preflight_without_writes(self):
+        gateway = FakeGateway()
+        gateway.quants[1001]['available_quantity'] = 0
+        service = WarehouseTransferService(gateway)
+        request = WarehouseTransferRequest(
+            warehouse='LGS',
+            picking_type_id=14,
+            lines=(
+                TransferLine(
+                    quant_id=1001,
+                    product_id=101,
+                    product_name='Prod 1',
+                    package_id=501,
+                    lot_id=301,
+                    source_location_id=103,
+                    quantity=10.0,
+                    uom_id=1,
+                    warehouse='LGS',
+                ),
+            ),
+            request_token='tok-4',
+        )
+        result = service.execute([request])[0]
+        self.assertFalse(result.success)
+        self.assertEqual(gateway.created_pickings, [])
+
+    def test_execute_recovers_own_assigned_picking_without_duplicate(self):
+        gateway = FakeGateway()
+        service = WarehouseTransferService(gateway)
+        request = WarehouseTransferRequest(
+            warehouse='LGS',
+            picking_type_id=14,
+            lines=(
+                TransferLine(
+                    quant_id=1001,
+                    product_id=101,
+                    product_name='Prod 1',
+                    package_id=501,
+                    lot_id=301,
+                    source_location_id=103,
+                    quantity=10.0,
+                    uom_id=1,
+                    warehouse='LGS',
+                ),
+            ),
+            request_token='tok-5',
+        )
+        gateway.existing_by_origin = [{
+            'id': 950,
+            'name': 'LGS/OUT/950',
+            'state': 'assigned',
+            'origin': request.origin,
+            'picking_type_id': 14,
+            'move_lines': [{
+                'id': 888,
+                'package_id': [501, 'PACK-1'],
+                'product_id': [101, 'Prod 1'],
+                'product_uom_id': 1,
+                'location_id': 103,
+                'location_dest_id': 93,
+                'lot_id': [301, 'LOT-A'],
+                'quantity': 10.0,
+                'quant_id': 1001,
+            }]
+        }]
+        result = service.execute([request])[0]
+        self.assertTrue(result.success)
+        self.assertEqual(gateway.created_pickings, [])
+
+    def test_execute_resumes_after_confirm_without_recreating_picking(self):
+        gateway = FakeGateway()
+        service = WarehouseTransferService(gateway)
+        request = WarehouseTransferRequest(
+            warehouse='LGS',
+            picking_type_id=14,
+            lines=(
+                TransferLine(
+                    quant_id=1001,
+                    product_id=101,
+                    product_name='Prod 1',
+                    package_id=501,
+                    lot_id=301,
+                    source_location_id=103,
+                    quantity=10.0,
+                    uom_id=1,
+                    warehouse='LGS',
+                ),
+            ),
+            request_token='tok-6',
+        )
+        gateway.existing_by_origin = [{
+            'id': 960,
+            'name': 'LGS/OUT/960',
+            'state': 'confirmed',
+            'origin': request.origin,
+            'picking_type_id': 14,
+            'move_ids': [5010],
+            'move_line_ids': [],
+            'moves': [{
+                'id': 5010,
+                'product_id': [101, 'Prod 1'],
+                'product_uom_qty': 10.0,
+                'product_uom': 1,
+                'location_id': 103,
+                'location_dest_id': 93,
+            }],
+            'move_lines': []
+        }]
+        gateway.pickings_store[960] = gateway.existing_by_origin[0]
+        result = service.execute([request])[0]
+        self.assertTrue(result.success)
+        self.assertEqual(gateway.created_pickings, [])
+        self.assertTrue(gateway.created_move_lines)
+
+    def test_wrong_or_missing_line_in_readback_is_not_success(self):
+        gateway = FakeGateway()
+        service = WarehouseTransferService(gateway)
+        request = WarehouseTransferRequest(
+            warehouse='LGS',
+            picking_type_id=14,
+            lines=(
+                TransferLine(
+                    quant_id=1001,
+                    product_id=101,
+                    product_name='Prod 1',
+                    package_id=501,
+                    lot_id=301,
+                    source_location_id=103,
+                    quantity=10.0,
+                    uom_id=1,
+                    warehouse='LGS',
+                ),
+            ),
+            request_token='tok-7',
+        )
+        gateway.snapshot_override = {
+            'id': 970,
+            'name': 'LGS/OUT/970',
+            'state': 'assigned',
+            'origin': request.origin,
+            'move_lines': [{
+                'id': 889,
+                'package_id': [999, 'WRONG'],
+                'product_id': [101, 'Prod 1'],
+                'product_uom_id': 1,
+                'location_id': 103,
+                'location_dest_id': 93,
+                'lot_id': [301, 'LOT-A'],
+                'quantity': 10.0,
+                'quant_id': 1001,
+            }]
+        }
+        self.assertFalse(service.execute([request])[0].success)
+
+    def test_partial_failure_is_reported_per_warehouse(self):
+        gateway = FakeGateway()
+        gateway.fail_create_for = 'LGS'
+        service = WarehouseTransferService(gateway)
+        lgs_req = WarehouseTransferRequest(
+            warehouse='LGS',
+            picking_type_id=14,
+            lines=(
+                TransferLine(
+                    quant_id=1001,
+                    product_id=101,
+                    product_name='Prod 1',
+                    package_id=501,
+                    lot_id=301,
+                    source_location_id=103,
+                    quantity=10.0,
+                    uom_id=1,
+                    warehouse='LGS',
+                ),
+            ),
+            request_token='tok-8',
+        )
+        rdt_req = WarehouseTransferRequest(
+            warehouse='RDT',
+            picking_type_id=38,
+            lines=(
+                TransferLine(
+                    quant_id=1002,
+                    product_id=101,
+                    product_name='Prod 1',
+                    package_id=502,
+                    lot_id=302,
+                    source_location_id=104,
+                    quantity=20.0,
+                    uom_id=1,
+                    warehouse='RDT',
+                ),
+            ),
+            request_token='tok-8',
+        )
+        results = service.execute([lgs_req, rdt_req])
+        self.assertEqual([r.success for r in results], [False, True])
+        self.assertIsNotNone(results[1].picking_id)
 
 
 if __name__ == '__main__':
