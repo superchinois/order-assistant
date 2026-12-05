@@ -85,3 +85,6 @@ temp/
 
 # --- Docker (build context should be controlled by .dockerignore too) ---
 docker-compose.override.yml
+
+# --- Isolated worktrees ---
+.worktrees/
