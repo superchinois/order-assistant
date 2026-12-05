@@ -101,6 +101,7 @@ def extract_available_packages(squants, target_warehouses=('LGS', 'RDT'), varian
             continue
         loc = q.get('location_id')
         loc_name = loc[1] if loc and isinstance(loc, (list, tuple)) and len(loc) > 1 else ''
+        loc_id = loc[0] if loc and isinstance(loc, (list, tuple)) and len(loc) > 0 else None
         wh = next((w for w in target_warehouses if loc_name.startswith(w)), None)
         if not wh:
             continue
@@ -111,8 +112,10 @@ def extract_available_packages(squants, target_warehouses=('LGS', 'RDT'), varian
         prod_name = prod[1] if prod and isinstance(prod, (list, tuple)) and len(prod) > 1 else ''
         lot = q.get('lot_id')
         lot_name = lot[1] if lot and isinstance(lot, (list, tuple)) and len(lot) > 1 else ''
+        lot_id = lot[0] if lot and isinstance(lot, (list, tuple)) and len(lot) > 0 else None
         uom = q.get('product_uom_id')
         uom_name = uom[1] if uom and isinstance(uom, (list, tuple)) and len(uom) > 1 else ''
+        uom_id = uom[0] if uom and isinstance(uom, (list, tuple)) and len(uom) > 0 else None
 
         packages.append({
             'quant_id': q.get('id'),
@@ -125,6 +128,9 @@ def extract_available_packages(squants, target_warehouses=('LGS', 'RDT'), varian
             'product_id': prod_id,
             'product_name': prod_name,
             'location_name': loc_name,
+            'location_id': loc_id,
+            'lot_id': lot_id,
+            'product_uom_id': uom_id,
         })
     return packages
 

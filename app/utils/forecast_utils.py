@@ -4,7 +4,7 @@ from utils.mongo_utils import compute_months_dict_betweenDates, reset_to_midnigh
 # Single implementation lives in data_connectors.sales_service; re-exported here
 # so existing `fu.get_ordered_items` call sites keep working.
 from data_connectors.sales_service import get_ordered_items
-from dateutil.relativedelta import relativedelta
+from services.warehouse_config import picking_type_ids
 from dotenv import dotenv_values
 from collections import namedtuple
 import utils.function_utils as od
@@ -159,7 +159,7 @@ def compute_demands(item_rows, keyfunc, qty_field, items_datasource):
 def get_ext_wh_transfers(odoo_api, start_date):
 # start_date : dt.datetime(2026,1,21)
 	start_date_str = start_date.strftime("%Y-%m-%d %H:%M:%S") if isinstance(start_date, dt.datetime) else start_date
-	rdt_or_lgs=[14,38]
+	rdt_or_lgs=picking_type_ids()
 	_domain = build_odoo_all_conditions([['state','!=','done'],['picking_type_id', 'in' ,rdt_or_lgs]
 										 , ['date','>',start_date_str]])
 	wh_transfers = odoo_api.extract_from_odoo('stock.picking', _domain,['name', 'date','location_id', 'location_dest_id', 'picking_type_id', 'move_line_ids'])
