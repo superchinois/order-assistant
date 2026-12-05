@@ -315,4 +315,5 @@ render_warehouse_transfer_workflow(
     st.session_state["selected_packages"],
     transfer_service,
     st.session_state,
+    odoo_base_url=env_config().get("ODOO_URL"),
 )

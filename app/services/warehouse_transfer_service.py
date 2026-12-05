@@ -85,10 +85,11 @@ def build_transfer_requests(selected_packages: Mapping[int, Mapping], request_to
         if wh not in WAREHOUSE_PICKING_TYPES:
             raise ValueError(f"Entrepôt non supporté ou inconnu : {wh}")
         
-        # Verify required write fields
+        # Verify required write fields. Odoo uses False for empty many2one
+        # values, which must not be accepted as a real id.
         required_fields = ['quant_id', 'product_id', 'product_name', 'package_id', 'location_id', 'quantity', 'product_uom_id']
         for fld in required_fields:
-            if pkg.get(fld) is None:
+            if pkg.get(fld) is None or pkg.get(fld) is False:
                 raise ValueError(f"Le paquet {qid} manque du champ obligatoire '{fld}' pour l'écriture.")
         
         qty = float(pkg.get('quantity', 0))
@@ -100,7 +101,11 @@ def build_transfer_requests(selected_packages: Mapping[int, Mapping], request_to
             product_id=int(pkg['product_id']),
             product_name=str(pkg['product_name']),
             package_id=int(pkg['package_id']),
-            lot_id=int(pkg['lot_id']) if pkg.get('lot_id') is not None else None,
+            lot_id=(
+                int(pkg['lot_id'])
+                if pkg.get('lot_id') is not None and pkg.get('lot_id') is not False
+                else None
+            ),
             source_location_id=int(pkg['location_id']),
             quantity=qty,
             uom_id=int(pkg['product_uom_id']),
@@ -172,11 +177,43 @@ def unwrap(val: Any) -> Any:
     return val
 
 
-def verify_snapshot(snapshot: dict, request: WarehouseTransferRequest) -> tuple[bool, str | None]:
+def normalize_many2one(val: Any) -> Any:
+    """Normalize an Odoo many2one value to an id or None.
+
+    Odoo returns ``False`` for empty many2one fields, and ``False`` is an
+    ``int`` in Python. Treat it (and id ``0``) as ``None`` before comparing
+    against the ids captured in the review.
+    """
+    value = unwrap(val)
+    if value is False or value == 0:
+        return None
+    return value
+
+
+def verify_snapshot(
+    snapshot: dict,
+    request: WarehouseTransferRequest,
+    destination_location_id: int | None = None,
+) -> tuple[bool, str | None]:
     state = snapshot.get('state')
     if state != 'assigned':
         return False, f"État du picking invalide ou non réservé : {state} (attendu : assigned)"
-    
+
+    header_picking_type_id = normalize_many2one(snapshot.get('picking_type_id'))
+    if header_picking_type_id is not None and header_picking_type_id != request.picking_type_id:
+        return False, (
+            f"Type de picking discordant (attendu : {request.picking_type_id}, "
+            f"trouvé : {header_picking_type_id})"
+        )
+
+    if destination_location_id is not None and 'location_dest_id' in snapshot:
+        header_destination_id = normalize_many2one(snapshot.get('location_dest_id'))
+        if header_destination_id != destination_location_id:
+            return False, (
+                f"Destination du picking discordante (attendu : {destination_location_id}, "
+                f"trouvé : {header_destination_id})"
+            )
+
     req_lines = request.lines
     snap_lines = snapshot.get('move_lines', [])
     
@@ -187,18 +224,19 @@ def verify_snapshot(snapshot: dict, request: WarehouseTransferRequest) -> tuple[
     
     normalized_snap = []
     for sl in snap_lines:
-        pkg_id = unwrap(sl.get('package_id'))
-        prod_id = unwrap(sl.get('product_id'))
-        uom_id = unwrap(sl.get('product_uom_id') or sl.get('product_uom'))
-        loc_id = unwrap(sl.get('location_id'))
-        dest_id = unwrap(sl.get('location_dest_id'))
-        lot_id = unwrap(sl.get('lot_id'))
-        if lot_id == 0 or lot_id is False:
-            lot_id = None
+        pkg_id = normalize_many2one(sl.get('package_id'))
+        result_pkg_id = normalize_many2one(sl.get('result_package_id'))
+        prod_id = normalize_many2one(sl.get('product_id'))
+        uom_id = normalize_many2one(sl.get('product_uom_id') or sl.get('product_uom'))
+        loc_id = normalize_many2one(sl.get('location_id'))
+        dest_id = normalize_many2one(sl.get('location_dest_id'))
+        lot_id = normalize_many2one(sl.get('lot_id'))
         qty = float(sl.get('quantity', 0.0))
-        quant_id = unwrap(sl.get('quant_id')) if 'quant_id' in sl else None
+        quant_id = normalize_many2one(sl.get('quant_id')) if 'quant_id' in sl else None
         normalized_snap.append({
             'package_id': pkg_id,
+            'has_result_package_id': 'result_package_id' in sl,
+            'result_package_id': result_pkg_id,
             'product_id': prod_id,
             'uom_id': uom_id,
             'location_id': loc_id,
@@ -213,12 +251,22 @@ def verify_snapshot(snapshot: dict, request: WarehouseTransferRequest) -> tuple[
     for r_line, s_line in zip(req_sorted, snap_sorted):
         if r_line.package_id != s_line['package_id']:
             return False, f"Colis discordant (attendu : {r_line.package_id}, trouvé : {s_line['package_id']})"
+        if s_line['has_result_package_id'] and r_line.package_id != s_line['result_package_id']:
+            return False, (
+                f"Colis résultant discordant (attendu : {r_line.package_id}, "
+                f"trouvé : {s_line['result_package_id']})"
+            )
         if r_line.product_id != s_line['product_id']:
             return False, f"Produit discordant (attendu : {r_line.product_id}, trouvé : {s_line['product_id']})"
         if r_line.uom_id != s_line['uom_id']:
             return False, f"UoM discordante (attendu : {r_line.uom_id}, trouvé : {s_line['uom_id']})"
         if r_line.source_location_id != s_line['location_id']:
             return False, f"Emplacement source discordant (attendu : {r_line.source_location_id}, trouvé : {s_line['location_id']})"
+        if destination_location_id is not None and s_line['location_dest_id'] != destination_location_id:
+            return False, (
+                f"Destination de ligne discordante (attendu : {destination_location_id}, "
+                f"trouvé : {s_line['location_dest_id']})"
+            )
         if r_line.quantity != s_line['quantity']:
             return False, f"Quantité discordante (attendu : {r_line.quantity}, trouvé : {s_line['quantity']})"
         if r_line.lot_id != s_line['lot_id']:
@@ -231,7 +279,11 @@ class WarehouseTransferService:
     def __init__(self, gateway: WarehouseTransferGateway):
         self.gateway = gateway
 
-    def preflight(self, requests: Sequence[WarehouseTransferRequest]) -> list[WarehouseReview]:
+    def preflight(
+        self,
+        requests: Sequence[WarehouseTransferRequest],
+        origin_pickings: Mapping[str, Sequence[Mapping]] | None = None,
+    ) -> list[WarehouseReview]:
         reviews = []
         for req in requests:
             issues = []
@@ -252,7 +304,79 @@ class WarehouseTransferService:
                 else:
                     issues.append(f"Emplacement de destination par défaut manquant pour le type de picking {picking_type_id}.")
 
-            # 2. Read quants and verify
+            # 2. Identify the origin-owned picking first. Its reservations must
+            # not make its own retry look like a stale quant.
+            if origin_pickings is not None:
+                raw_existing = origin_pickings.get(req.origin, [])
+                if isinstance(raw_existing, Exception):
+                    issues.append(f"Impossible de vérifier les pickings existants pour l'entrepôt {wh}.")
+                    existing = []
+                else:
+                    existing = list(raw_existing)
+            else:
+                try:
+                    existing = list(self.gateway.find_pickings_by_origin(req.origin))
+                except Exception:
+                    issues.append(f"Impossible de vérifier les pickings existants pour l'entrepôt {wh}.")
+                    existing = []
+
+            active_existing = [p for p in existing if p.get('state') not in ['done', 'cancel']]
+            recovery_picking_id = None
+            if active_existing:
+                recovery_picking_id = active_existing[0].get('id')
+
+            own_reserved_quantities = defaultdict(float)
+            own_reserved_unknown = set()
+            own_snapshot_packages = set()
+            for pick in active_existing:
+                pick_id = pick.get('id')
+                if not pick_id:
+                    continue
+                try:
+                    snapshot = self.gateway.get_picking_snapshot(pick_id)
+                except Exception:
+                    continue
+                for ml in snapshot.get('move_lines', []) or []:
+                    pkg_id = normalize_many2one(ml.get('package_id'))
+                    if pkg_id is None:
+                        pkg_id = normalize_many2one(ml.get('result_package_id'))
+                    if pkg_id is None:
+                        continue
+                    own_snapshot_packages.add(pkg_id)
+                    qty = ml.get('quantity')
+                    if qty is None:
+                        own_reserved_unknown.add(pkg_id)
+                    else:
+                        own_reserved_quantities[pkg_id] += float(qty or 0)
+
+            # 3. Check active package transfers
+            package_ids = [l.package_id for l in req.lines]
+            active_transfers = self.gateway.find_active_package_transfers(
+                package_ids, list(WAREHOUSE_PICKING_TYPES.values())
+            )
+
+            conflicting_transfers = []
+            for t in active_transfers:
+                t_origin = t.get('origin')
+                t_pkg = normalize_many2one(t.get('package_id'))
+                t_pick_id = normalize_many2one(t.get('picking_id'))
+
+                if t_origin == req.origin:
+                    if recovery_picking_id is None and t_pick_id:
+                        recovery_picking_id = t_pick_id
+                    if t_pkg is not None and t_pkg not in own_snapshot_packages:
+                        qty = t.get('quantity')
+                        if qty is None:
+                            own_reserved_unknown.add(t_pkg)
+                        else:
+                            own_reserved_quantities[t_pkg] += float(qty or 0)
+                else:
+                    conflicting_transfers.append((t_pkg, t_origin))
+
+            if conflicting_transfers:
+                issues.append("Certains colis font déjà l'objet d'un transfert actif (conflit d'origine).")
+
+            # 4. Read quants and verify them against the reviewed lines
             quant_ids = [l.quant_id for l in req.lines]
             quants = self.gateway.get_quants(quant_ids)
             quant_map = {q['id']: q for q in quants}
@@ -271,57 +395,64 @@ class WarehouseTransferService:
                     issues.append(f"Quant {line.quant_id} (colis {line.package_id}) introuvable ou supprimé.")
                     continue
 
-                # Verify product
-                q_prod = q.get('product_id')
-                q_prod_id = q_prod[0] if isinstance(q_prod, (list, tuple)) else q_prod
+                q_prod_id = normalize_many2one(q.get('product_id'))
                 if q_prod_id != line.product_id:
                     issues.append(f"Produit modifié pour le colis {line.package_id}.")
 
-                # Verify package
-                q_pkg = q.get('package_id')
-                q_pkg_id = q_pkg[0] if isinstance(q_pkg, (list, tuple)) else q_pkg
+                q_pkg_id = normalize_many2one(q.get('package_id'))
                 if q_pkg_id != line.package_id:
                     issues.append(f"Colis modifié pour quant {line.quant_id}.")
 
-                # Verify lot
-                q_lot = q.get('lot_id')
-                q_lot_id = q_lot[0] if isinstance(q_lot, (list, tuple)) and q_lot[0] else (q_lot if isinstance(q_lot, int) else None)
+                q_lot_id = normalize_many2one(q.get('lot_id'))
                 if q_lot_id != line.lot_id:
                     issues.append(f"Lot modifié pour le colis {line.package_id}.")
 
-                # Verify location warehouse
                 q_loc = q.get('location_id')
+                q_loc_id = normalize_many2one(q_loc)
                 q_loc_name = q_loc[1] if q_loc and isinstance(q_loc, (list, tuple)) and len(q_loc) > 1 else ''
+                if q_loc_id != line.source_location_id:
+                    issues.append(
+                        f"Emplacement modifié pour le colis {line.package_id} "
+                        f"(attendu : {line.source_location_id}, trouvé : {q_loc_id})."
+                    )
                 if not q_loc_name.startswith(wh):
-                    issues.append(f"Le colis {line.package_id} n'est plus dans l'entrepôt {wh} (emplacement : {q_loc_name}).")
+                    issues.append(
+                        f"Le colis {line.package_id} n'est plus dans l'entrepôt {wh} "
+                        f"(emplacement : {q_loc_name})."
+                    )
 
-                # Verify available quantity
-                avail_qty = float(q.get('available_quantity', q.get('quantity', 0)))
-                if avail_qty < line.quantity:
-                    issues.append(f"Quantité disponible insuffisante pour le colis {line.package_id} (dispo: {avail_qty}, requis: {line.quantity}).")
+                q_uom_id = normalize_many2one(q.get('product_uom_id'))
+                if q_uom_id != line.uom_id:
+                    issues.append(
+                        f"UoM modifiée pour le colis {line.package_id} "
+                        f"(attendu : {line.uom_id}, trouvé : {q_uom_id})."
+                    )
 
-            # 3. Check active package transfers
-            package_ids = [l.package_id for l in req.lines]
-            active_transfers = self.gateway.find_active_package_transfers(package_ids, list(WAREHOUSE_PICKING_TYPES.values()))
-            
-            recovery_picking_id = None
-            conflicting_transfers = []
-            for t in active_transfers:
-                t_origin = t.get('origin')
-                t_pkg = t.get('package_id')
-                t_pick = t.get('picking_id')
-                t_pick_id = t_pick[0] if isinstance(t_pick, (list, tuple)) else t_pick
+                q_qty = float(q.get('quantity', 0) or 0)
+                if q_qty != line.quantity:
+                    issues.append(
+                        f"Quantité modifiée pour le colis {line.package_id} "
+                        f"(attendu : {line.quantity}, trouvé : {q_qty})."
+                    )
 
-                if t_origin == req.origin:
-                    if recovery_picking_id is None and t_pick_id:
-                        recovery_picking_id = t_pick_id
+                raw_available = q.get('available_quantity')
+                if raw_available is None or raw_available is False:
+                    reserved_qty = float(q.get('reserved_quantity', 0) or 0)
+                    avail_qty = q_qty - reserved_qty
                 else:
-                    conflicting_transfers.append((t_pkg, t_origin))
+                    avail_qty = float(raw_available or 0)
+                if avail_qty < line.quantity:
+                    if line.package_id in own_reserved_unknown:
+                        own_credit = line.quantity
+                    else:
+                        own_credit = own_reserved_quantities.get(line.package_id, 0.0)
+                    if avail_qty + own_credit < line.quantity:
+                        issues.append(
+                            f"Quantité disponible insuffisante pour le colis {line.package_id} "
+                            f"(dispo: {avail_qty}, requis: {line.quantity})."
+                        )
 
-            if conflicting_transfers:
-                issues.append(f"Certains colis font déjà l'objet d'un transfert actif (conflit d'origine).")
-
-            # 4. Resolve source header location
+            # 5. Resolve source header location
             locations_list = self.gateway.get_locations(list(location_ids_set))
             locations_map = {loc['id']: loc for loc in locations_list}
             common_src = common_source_location(list(location_ids_set), locations_map)
@@ -348,7 +479,17 @@ class WarehouseTransferService:
         return reviews
 
     def execute(self, requests: Sequence[WarehouseTransferRequest]) -> list[TransferResult]:
-        reviews = self.preflight(requests)
+        # Identify origin-owned pickings before availability validation: a
+        # previous attempt may already reserve the selected quants, and that
+        # reservation must not block its own recovery.
+        origin_pickings = {}
+        for req in requests:
+            try:
+                origin_pickings[req.origin] = list(self.gateway.find_pickings_by_origin(req.origin))
+            except Exception as exc:
+                origin_pickings[req.origin] = exc
+
+        reviews = self.preflight(requests, origin_pickings=origin_pickings)
         review_map = {r.warehouse: r for r in reviews}
         results = []
 
@@ -366,7 +507,16 @@ class WarehouseTransferService:
             picking_id = None
             picking_name = None
             try:
-                existing = self.gateway.find_pickings_by_origin(req.origin)
+                raw_existing = origin_pickings.get(req.origin, [])
+                if isinstance(raw_existing, Exception):
+                    raise raw_existing
+                existing = list(raw_existing)
+                if not existing and review.recovery_picking_id:
+                    # Preflight saw the origin on an active package transfer;
+                    # adopt that picking even if the origin search was stale.
+                    recovered = self.gateway.get_picking_snapshot(review.recovery_picking_id)
+                    if recovered and recovered.get('id'):
+                        existing = [recovered]
                 active_existing = [p for p in existing if p.get('state') not in ['done', 'cancel']]
                 done_cancel_existing = [p for p in existing if p.get('state') in ['done', 'cancel']]
 
@@ -409,7 +559,7 @@ class WarehouseTransferService:
                         continue
 
                     if state == 'assigned':
-                        ok, err = verify_snapshot(snapshot, req)
+                        ok, err = verify_snapshot(snapshot, req, review.destination_location_id)
                         results.append(TransferResult(
                             warehouse=req.warehouse,
                             success=ok,
@@ -501,7 +651,7 @@ class WarehouseTransferService:
 
                     self.gateway.assign_picking(picking_id)
                     final_snapshot = self.gateway.get_picking_snapshot(picking_id)
-                    ok, err = verify_snapshot(final_snapshot, req)
+                    ok, err = verify_snapshot(final_snapshot, req, review.destination_location_id)
                     results.append(TransferResult(
                         warehouse=req.warehouse,
                         success=ok,
@@ -573,7 +723,7 @@ class WarehouseTransferService:
                     self.gateway.assign_picking(picking_id)
 
                     final_snapshot = self.gateway.get_picking_snapshot(picking_id)
-                    ok, err = verify_snapshot(final_snapshot, req)
+                    ok, err = verify_snapshot(final_snapshot, req, review.destination_location_id)
                     results.append(TransferResult(
                         warehouse=req.warehouse,
                         success=ok,
@@ -588,6 +738,7 @@ class WarehouseTransferService:
                     warehouse=req.warehouse,
                     success=False,
                     picking_id=picking_id,
+                    picking_name=picking_name,
                     error=str(e)
                 ))
 

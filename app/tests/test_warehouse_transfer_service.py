@@ -178,6 +178,7 @@ class FakeGateway:
                 move_lines = [{
                     'id': 888,
                     'package_id': [l['package_id'], 'Pkg'],
+                    'result_package_id': [l['result_package_id'], 'Pkg'],
                     'product_id': [l['product_id'], 'Prod'],
                     'product_uom_id': l['product_uom_id'],
                     'location_id': l['location_id'],
@@ -210,6 +211,29 @@ class FakeGateway:
             'moves': [],
             'move_lines': [],
         }
+
+
+def make_request(token='tok-1', warehouse='LGS', picking_type_id=14, quant_id=1001,
+                 product_id=101, product_name='Prod 1', package_id=501, lot_id=301,
+                 location_id=103, quantity=10.0, uom_id=1):
+    return WarehouseTransferRequest(
+        warehouse=warehouse,
+        picking_type_id=picking_type_id,
+        lines=(
+            TransferLine(
+                quant_id=quant_id,
+                product_id=product_id,
+                product_name=product_name,
+                package_id=package_id,
+                lot_id=lot_id,
+                source_location_id=location_id,
+                quantity=quantity,
+                uom_id=uom_id,
+                warehouse=warehouse,
+            ),
+        ),
+        request_token=token,
+    )
 
 
 class TestWarehouseTransferService(unittest.TestCase):
@@ -484,9 +508,11 @@ class TestWarehouseTransferService(unittest.TestCase):
             'state': 'assigned',
             'origin': request.origin,
             'picking_type_id': 14,
+            'location_dest_id': [93, 's/s/2_/Froid'],
             'move_lines': [{
                 'id': 888,
                 'package_id': [501, 'PACK-1'],
+                'result_package_id': [501, 'PACK-1'],
                 'product_id': [101, 'Prod 1'],
                 'product_uom_id': 1,
                 'location_id': 103,
@@ -527,6 +553,7 @@ class TestWarehouseTransferService(unittest.TestCase):
             'state': 'confirmed',
             'origin': request.origin,
             'picking_type_id': 14,
+            'location_dest_id': [93, 's/s/2_/Froid'],
             'move_ids': [5010],
             'move_line_ids': [],
             'moves': [{
@@ -628,6 +655,188 @@ class TestWarehouseTransferService(unittest.TestCase):
         results = service.execute([lgs_req, rdt_req])
         self.assertEqual([r.success for r in results], [False, True])
         self.assertIsNotNone(results[1].picking_id)
+
+
+    def test_execute_recovers_own_assigned_picking_when_quant_available_is_zero(self):
+        gateway = FakeGateway()
+        gateway.quants[1001]['available_quantity'] = 0.0
+        service = WarehouseTransferService(gateway)
+        request = make_request(token='tok-recovery-zero')
+        gateway.existing_by_origin = [{
+            'id': 950,
+            'name': 'LGS/OUT/950',
+            'state': 'assigned',
+            'origin': request.origin,
+            'picking_type_id': 14,
+            'location_dest_id': [93, 's/s/2_/Froid'],
+            'move_lines': [{
+                'id': 888,
+                'package_id': [501, 'PACK-1'],
+                'result_package_id': [501, 'PACK-1'],
+                'product_id': [101, 'Prod 1'],
+                'product_uom_id': 1,
+                'location_id': 103,
+                'location_dest_id': 93,
+                'lot_id': [301, 'LOT-A'],
+                'quantity': 10.0,
+                'quant_id': 1001,
+            }],
+        }]
+
+        review = service.preflight([request])[0]
+        self.assertFalse(review.blocked)
+        self.assertEqual(review.recovery_picking_id, 950)
+
+        result = service.execute([request])[0]
+        self.assertTrue(result.success)
+        self.assertEqual(gateway.created_pickings, [])
+
+    def test_preflight_normalizes_raw_odoo_false_many2one_values(self):
+        gateway = FakeGateway()
+        gateway.quants[1003]['lot_id'] = False
+        service = WarehouseTransferService(gateway)
+        request = make_request(quant_id=1003, product_id=102, package_id=503, lot_id=None, quantity=5.0)
+
+        review = service.preflight([request])[0]
+        self.assertFalse(review.blocked)
+        self.assertNotIn('Lot modifié', ' '.join(review.issues))
+
+        gateway.quants[1003]['location_id'] = False
+        gateway.quants[1003]['product_uom_id'] = False
+        review = service.preflight([request])[0]
+        issues = ' '.join(review.issues)
+        self.assertIn('Emplacement modifié', issues)
+        self.assertIn('UoM modifiée', issues)
+
+    def test_preflight_blocks_changed_exact_location_within_same_warehouse(self):
+        gateway = FakeGateway()
+        gateway.locations[105] = {
+            'id': 105,
+            'complete_name': 'LGS/Stock/Row2',
+            'location_id': [28, 'LGS/Stock'],
+        }
+        gateway.quants[1001]['location_id'] = [105, 'LGS/Stock/Row2']
+        service = WarehouseTransferService(gateway)
+
+        review = service.preflight([make_request()])[0]
+        self.assertTrue(review.blocked)
+        self.assertIn('Emplacement modifié', ' '.join(review.issues))
+
+    def test_preflight_blocks_changed_uom(self):
+        gateway = FakeGateway()
+        gateway.quants[1001]['product_uom_id'] = [2, 'g']
+        service = WarehouseTransferService(gateway)
+
+        review = service.preflight([make_request()])[0]
+        self.assertTrue(review.blocked)
+        self.assertIn('UoM modifiée', ' '.join(review.issues))
+
+    def test_preflight_blocks_changed_quantity_even_when_available_is_sufficient(self):
+        gateway = FakeGateway()
+        gateway.quants[1001]['quantity'] = 12.0
+        gateway.quants[1001]['available_quantity'] = 12.0
+        service = WarehouseTransferService(gateway)
+
+        review = service.preflight([make_request(quantity=10.0)])[0]
+        self.assertTrue(review.blocked)
+        self.assertIn('Quantité modifiée', ' '.join(review.issues))
+
+    def test_readback_wrong_line_destination_is_not_success(self):
+        gateway = FakeGateway()
+        service = WarehouseTransferService(gateway)
+        request = make_request(token='tok-dest')
+        gateway.snapshot_override = {
+            'id': 970,
+            'name': 'LGS/OUT/970',
+            'state': 'assigned',
+            'origin': request.origin,
+            'picking_type_id': 14,
+            'location_dest_id': [93, 's/s/2_/Froid'],
+            'move_lines': [{
+                'id': 889,
+                'package_id': [501, 'PACK-1'],
+                'result_package_id': [501, 'PACK-1'],
+                'product_id': [101, 'Prod 1'],
+                'product_uom_id': 1,
+                'location_id': 103,
+                'location_dest_id': 999,
+                'lot_id': [301, 'LOT-A'],
+                'quantity': 10.0,
+                'quant_id': 1001,
+            }],
+        }
+        result = service.execute([request])[0]
+        self.assertFalse(result.success)
+        self.assertIn('Destination de ligne', result.error)
+
+    def test_readback_wrong_header_destination_is_not_success(self):
+        gateway = FakeGateway()
+        service = WarehouseTransferService(gateway)
+        request = make_request(token='tok-header-dest')
+        gateway.snapshot_override = {
+            'id': 970,
+            'name': 'LGS/OUT/970',
+            'state': 'assigned',
+            'origin': request.origin,
+            'picking_type_id': 14,
+            'location_dest_id': [94, 's/s/1_/Froid'],
+            'move_lines': [{
+                'id': 889,
+                'package_id': [501, 'PACK-1'],
+                'result_package_id': [501, 'PACK-1'],
+                'product_id': [101, 'Prod 1'],
+                'product_uom_id': 1,
+                'location_id': 103,
+                'location_dest_id': 93,
+                'lot_id': [301, 'LOT-A'],
+                'quantity': 10.0,
+                'quant_id': 1001,
+            }],
+        }
+        result = service.execute([request])[0]
+        self.assertFalse(result.success)
+        self.assertIn('Destination du picking', result.error)
+
+    def test_readback_wrong_result_package_is_not_success(self):
+        gateway = FakeGateway()
+        service = WarehouseTransferService(gateway)
+        request = make_request(token='tok-result-pkg')
+        gateway.snapshot_override = {
+            'id': 970,
+            'name': 'LGS/OUT/970',
+            'state': 'assigned',
+            'origin': request.origin,
+            'picking_type_id': 14,
+            'location_dest_id': [93, 's/s/2_/Froid'],
+            'move_lines': [{
+                'id': 889,
+                'package_id': [501, 'PACK-1'],
+                'result_package_id': [999, 'WRONG'],
+                'product_id': [101, 'Prod 1'],
+                'product_uom_id': 1,
+                'location_id': 103,
+                'location_dest_id': 93,
+                'lot_id': [301, 'LOT-A'],
+                'quantity': 10.0,
+                'quant_id': 1001,
+            }],
+        }
+        result = service.execute([request])[0]
+        self.assertFalse(result.success)
+        self.assertIn('Colis résultant', result.error)
+
+
+
+    def test_preflight_uses_reserved_quantity_when_available_is_missing(self):
+        gateway = FakeGateway()
+        del gateway.quants[1001]['available_quantity']
+        gateway.quants[1001]['reserved_quantity'] = 10.0
+        service = WarehouseTransferService(gateway)
+
+        review = service.preflight([make_request()])[0]
+        self.assertTrue(review.blocked)
+        self.assertIn('Quantité disponible insuffisante', ' '.join(review.issues))
+
 
 
 if __name__ == '__main__':

@@ -32,11 +32,33 @@ def selection_fingerprint(selected_packages: Mapping[int, Mapping]) -> str:
     return hashlib.sha256(raw.encode('utf-8')).hexdigest()
 
 
+def build_picking_url(base_url: str | None, picking_id: int | None) -> str | None:
+    """Build a direct Odoo picking form URL without making any request."""
+    if not base_url or not picking_id:
+        return None
+    return f"{base_url.rstrip('/')}/web#id={picking_id}&model=stock.picking&view_type=form"
+
+
+def _invalidate_transfer_caches(state: MutableMapping) -> None:
+    state.pop("ext_wh_transfers", None)
+    for key in list(state.keys()):
+        if key.startswith("available_pkgs_"):
+            del state[key]
+
+
+def _result_url(result: TransferResult, odoo_base_url: str | None) -> str | None:
+    return getattr(result, 'url', None) or build_picking_url(odoo_base_url, result.picking_id)
+
+
 def render_warehouse_transfer_workflow(
     selected_packages: dict[int, dict],
     service: WarehouseTransferService,
     state: MutableMapping,
+    odoo_base_url: str | None = None,
+    base_url: str | None = None,
 ) -> None:
+    if odoo_base_url is None:
+        odoo_base_url = base_url
     if "warehouse_transfer_results" not in state:
         state["warehouse_transfer_results"] = []
 
@@ -45,13 +67,28 @@ def render_warehouse_transfer_workflow(
     if results:
         st.subheader("📋 Résultats des transferts Odoo")
         for res in results:
+            link = _result_url(res, odoo_base_url)
             if res.success:
                 msg = f"✅ **{res.warehouse}** : Picking `{res.picking_name or res.picking_id}` créé et réservé avec succès."
                 if res.state:
                     msg += f" (État : {res.state})"
+                if link:
+                    msg += f" [Ouvrir dans Odoo]({link})"
                 st.success(msg)
             else:
-                st.error(f"❌ **{res.warehouse}** : Échec du transfert. Erreur : {res.error}")
+                parts = [f"❌ **{res.warehouse}** : Échec du transfert."]
+                if res.picking_name or res.picking_id:
+                    label = res.picking_name or f"ID {res.picking_id}"
+                    parts.append(f"Picking créé : `{label}`.")
+                    if res.picking_name and res.picking_id:
+                        parts.append(f"ID : {res.picking_id}.")
+                if res.state:
+                    parts.append(f"État : {res.state}.")
+                if res.error:
+                    parts.append(f"Erreur : {res.error}")
+                if link:
+                    parts.append(f"[Ouvrir dans Odoo]({link})")
+                st.error(" ".join(parts))
 
         if st.button("Effacer les résultats", key="clear_transfer_results"):
             state.pop("warehouse_transfer_results", None)
@@ -63,13 +100,26 @@ def render_warehouse_transfer_workflow(
     st.divider()
     st.subheader("🔄 Préparation et transfert vers les entrepôts")
 
-    # Check fingerprint / selection change
+    # Check fingerprint / selection change. A retry state records the exact
+    # post-cleanup selection so automatic successful-package removal does not
+    # rotate the origin token, while a genuine user edit still does.
     current_fp = selection_fingerprint(selected_packages)
     stored_review = state.get("warehouse_transfer_review")
-    if stored_review and stored_review.get("fingerprint") != current_fp:
-        state.pop("warehouse_review", None)
+    retry_state = state.get("warehouse_transfer_retry")
+
+    if retry_state and retry_state.get("fingerprint") != current_fp:
+        # The operator changed the remaining selection: this is a new attempt.
         state.pop("warehouse_transfer_review", None)
+        state.pop("warehouse_transfer_retry", None)
         state.pop("warehouse_transfer_token", None)
+    elif stored_review and stored_review.get("fingerprint") != current_fp:
+        # Automatic cleanup may leave a stale review behind. Keep the retry
+        # token when the current selection matches the recorded retry state.
+        state.pop("warehouse_transfer_review", None)
+        if retry_state and retry_state.get("token") == state.get("warehouse_transfer_token"):
+            state["warehouse_transfer_token"] = retry_state["token"]
+        else:
+            state.pop("warehouse_transfer_token", None)
 
     if "warehouse_transfer_token" not in state:
         state["warehouse_transfer_token"] = uuid.uuid4().hex[:8]
@@ -86,6 +136,7 @@ def render_warehouse_transfer_workflow(
                 "requests": requests,
                 "reviews": reviews,
             }
+            state.pop("warehouse_transfer_retry", None)
             state.pop("warehouse_transfer_results", None)
             st.rerun()
         except Exception as e:
@@ -118,33 +169,53 @@ def render_warehouse_transfer_workflow(
             state["warehouse_transfer_executing"] = True
             try:
                 exec_results = service.execute(requests)
-                state["warehouse_transfer_results"] = exec_results
-                state.pop("warehouse_transfer_executing", None)
-
-                success_warehouses = {res.warehouse for res in exec_results if res.success}
-                fail_warehouses = {res.warehouse for res in exec_results if not res.success}
-
-                quants_to_remove = [
-                    qid for qid, pkg in selected_packages.items()
-                    if pkg.get('warehouse') in success_warehouses
-                ]
-                for qid in quants_to_remove:
-                    del selected_packages[qid]
-
-                if success_warehouses:
-                    state.pop("ext_wh_transfers", None)
-                    for key in list(state.keys()):
-                        if key.startswith("available_pkgs_"):
-                            del state[key]
-
-                if not fail_warehouses:
-                    state.pop("warehouse_transfer_token", None)
-                    state.pop("warehouse_transfer_review", None)
-                else:
-                    # Keep token for failures/ambiguous outcomes so same selection can recover
-                    pass
-
-                st.rerun()
             except Exception as e:
+                _invalidate_transfer_caches(state)
                 state.pop("warehouse_transfer_executing", None)
                 st.error(f"Erreur lors de l'exécution : {e}")
+                return
+
+            # Any execution is a write attempt: cached availability and
+            # transfer lists may be stale even when every warehouse failed.
+            _invalidate_transfer_caches(state)
+            state["warehouse_transfer_results"] = exec_results
+
+            success_warehouses = {res.warehouse for res in exec_results if res.success}
+            fail_warehouses = {res.warehouse for res in exec_results if not res.success}
+
+            quants_to_remove = [
+                qid for qid, pkg in selected_packages.items()
+                if pkg.get('warehouse') in success_warehouses
+            ]
+            for qid in quants_to_remove:
+                del selected_packages[qid]
+
+            if fail_warehouses:
+                # Keep the same token/origin so the remaining warehouses can
+                # recover their own picking. Restrict the stored review to
+                # the failed warehouses and track the automatic cleanup
+                # selection explicitly.
+                remaining_fp = selection_fingerprint(selected_packages)
+                review_data = state.get("warehouse_transfer_review")
+                if review_data:
+                    review_data["requests"] = [
+                        r for r in review_data.get("requests", [])
+                        if r.warehouse in fail_warehouses
+                    ]
+                    review_data["reviews"] = [
+                        r for r in review_data.get("reviews", [])
+                        if r.warehouse in fail_warehouses
+                    ]
+                    review_data["fingerprint"] = remaining_fp
+                    review_data["token"] = state.get("warehouse_transfer_token")
+                state["warehouse_transfer_retry"] = {
+                    "token": state.get("warehouse_transfer_token"),
+                    "fingerprint": remaining_fp,
+                }
+            else:
+                state.pop("warehouse_transfer_token", None)
+                state.pop("warehouse_transfer_review", None)
+                state.pop("warehouse_transfer_retry", None)
+
+            state.pop("warehouse_transfer_executing", None)
+            st.rerun()
