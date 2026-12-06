@@ -94,8 +94,14 @@ class SalesService:
                                     ,self.odoo_cache.variants.values()))
 
         raw_historical_data = pd.DataFrame(self.mongo_inv_dao.apply_aggregate(*stock_moves_for_itemcodes(last_week_sold_items, sinceDate, today)))
-        pivotted = pivot_(raw_historical_data.query("timestamp<@isotoday and timestamp>@isoprev_two_w"))
-        frequent_items = pd.DataFrame(pivotted.to_dict(orient='records'))
+        if raw_historical_data.empty:
+            frequent_items = pd.DataFrame(columns=["item_id", "itemcode", "dscription"])
+        else:
+            pivotted = pivot_(raw_historical_data.query("timestamp<@isotoday and timestamp>@isoprev_two_w"))
+            if pivotted.empty:
+                frequent_items = pd.DataFrame(columns=["item_id", "itemcode", "dscription"])
+            else:
+                frequent_items = pd.DataFrame(pivotted.to_dict(orient='records'))
         trends = compute_metrics(frequent_items)
         return trends
 

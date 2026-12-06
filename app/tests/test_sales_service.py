@@ -1,6 +1,13 @@
 import unittest
 
-from data_connectors.sales_service import convert_to_tmpl_id
+import pandas as pd
+
+from data_connectors.sales_service import SalesService, convert_to_tmpl_id
+
+TREND_COLUMNS = [
+    'item_id', 'itemcode', 'dscription', '7d', 'prev7d', '14d', 'prev14d',
+    'daily_sales_last_6d',
+]
 
 
 class FakeVariants:
@@ -12,10 +19,32 @@ class FakeVariants:
     def by_id(self, id, default=None):
         return self._mapping.get(id, default)
 
+    def values(self):
+        return []
+
 
 class FakeOdooCache:
     def __init__(self, variant_to_item):
+        self._api = object()
         self.variants = FakeVariants(variant_to_item)
+
+
+class EmptySalesDao:
+    def find_query(self, query):
+        return pd.DataFrame(columns=['item_id', 'docdate', 'quantity'])
+
+    def apply_aggregate(self, *args):
+        return iter([])
+
+
+class TestGetSalesAndTrendsEmpty(unittest.TestCase):
+    def test_returns_empty_trend_schema_when_mongo_has_no_sales(self):
+        service = SalesService(FakeOdooCache({}), EmptySalesDao())
+
+        trends = service.get_sales_and_trends()
+
+        self.assertTrue(trends.empty)
+        self.assertEqual(list(trends.columns), TREND_COLUMNS)
 
 
 class TestConvertToTmplId(unittest.TestCase):

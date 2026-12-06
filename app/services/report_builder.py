@@ -86,6 +86,9 @@ class ReportBuilder:
 		trends = self.sales_services.get_sales_and_trends()
 		trends_df = self.inventory_service.augment_with_stocks(trends)
 		trends_df = self.sales_services.compute_projections(trends_df, self.masterdata, strategy)
+		if trends_df.empty:
+			summary_df = pd.DataFrame(columns=['supplier', f'under_{cutoff}day_cover'])
+			return summary_df, trends_df
 
 		values=['item_id']
 		index=['supplier']
