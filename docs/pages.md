@@ -146,6 +146,7 @@ In addition to reporting, the page includes an interactive **Transferts Odoo** w
 1. **Selection & preflight** — choose orderable packages from LGS or RDT quants (excluding those already in transit), review the transfer parameters via a two-step preflight workflow.
 2. **Two-step transfer flow** — preflight inspects stock and validates picking types, exact quant source location, picking-type destination (`s/s/2_/Froid`), one picking per warehouse, full reservation without validation (`assigned`/Ready status with `result_package_id`), recovery behavior for pending pickings, and single-operator / single-quant assumptions.
 3. **Execution & recovery** — confirm creation, creating reserved pickings in Odoo, automatically clearing successfully transferred packages from selection and active cache, and retaining results for audit/recovery.
+   Both transfer picking types use `reservation_method='at_confirm'`, so `action_confirm` already reserves the quants and creates one `stock.move.line` per package. The service therefore **adopts those reservation lines** (writing their `result_package_id`) instead of creating its own, which would double every line and double-reserve the quants. It only creates lines for reviewed packages Odoo did not reserve, then calls `action_assign` and verifies the read-back (`assigned`, exact package lines).
 
 ### Banking (Import Banking)
 

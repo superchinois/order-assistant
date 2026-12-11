@@ -103,6 +103,11 @@ class OdooWarehouseGateway:
             ids.append(int(res))
         return ids
 
+    def write_move_lines(self, line_ids: Sequence[int], values: dict) -> None:
+        if not line_ids:
+            return
+        self._api.o_execute('stock.move.line', 'write', [list(line_ids), values])
+
     def confirm_picking(self, picking_id: int) -> None:
         self._api.o_execute('stock.picking', 'action_confirm', [[picking_id]])
 

@@ -46,6 +46,14 @@ class TestWarehouseTransferOdoo(unittest.TestCase):
         ])
         self.assertNotIn('button_validate', [c[1] for c in cache._api.calls])
 
+    def test_write_move_lines_uses_one_write_call(self):
+        cache = FakeCache()
+        gateway = OdooWarehouseGateway(cache)
+        gateway.write_move_lines([11, 12], {'result_package_id': 822})
+        self.assertEqual(cache._api.calls, [
+            ('stock.move.line', 'write', [[11, 12], {'result_package_id': 822}]),
+        ])
+
     def test_quant_read_requests_reservation_fields(self):
         cache = FakeCache()
         gateway = OdooWarehouseGateway(cache)
