@@ -5,8 +5,20 @@ from utils.function_utils import _map, compose, nth, take, _filter, _and, _in, _
 
 import functools
 import datetime as dt
+from typing import Callable, Mapping, Sequence
 import pandas as pd
 import numpy as np
+
+EXT_WH_WAREHOUSES = ('LGS', 'RDT')
+EXT_WH_QUANT_DOMAIN = [
+    ['quantity', '>', 0],
+    ['package_id', '!=', False],
+    '|',
+    ['location_id.complete_name', '=like', 'LGS/%'],
+    ['location_id.complete_name', '=like', 'RDT/%'],
+]
+ORDERABLE_QUANT_FIELDS = ["id", "inventory_quantity", "location_id", "lot_id", "on_hand", "package_id", "product_id", "product_reference_code",
+                          "quantity", "product_uom_id", "inventory_quantity_set", "warehouse_id"]
 
 def fetch_masterdata(odoo_cache):
     fields_mapping =[('id', 'itemid'), ('default_code', 'itemcode'),
@@ -152,6 +164,102 @@ def get_stock_values(stocks, item_id):
 
 
 
+def build_ext_wh_catalog(masterdata: pd.DataFrame) -> dict[int, dict]:
+    """Index the Odoo masterdata by template id for the external-stock browser."""
+    catalog = {}
+    for record in masterdata.to_dict('records'):
+        catalog[int(record['itemid'])] = {
+            'itemcode': _as_text(record.get('itemcode')),
+            'supplier': _as_text(record.get('supplier')),
+            'categorie': _as_text(record.get('categorie')),
+        }
+    return catalog
+
+
+def _as_text(value) -> str:
+    return value if isinstance(value, str) else ''
+
+
+def summarize_external_warehouse_products(
+    packages: Sequence[Mapping],
+    catalog: Mapping[int, Mapping],
+    template_of: Callable[[int], int | None] | None = None,
+) -> list[dict]:
+    """Aggregate external-warehouse package stock into one row per variant.
+
+    Sales are not an input: items that never sold are listed like any other.
+    """
+    grouped = {}
+    for pkg in packages:
+        warehouse = pkg.get('warehouse')
+        if warehouse not in EXT_WH_WAREHOUSES:
+            continue
+        variant_id = int(pkg['product_id'])
+        row = grouped.get(variant_id)
+        if row is None:
+            row = {
+                'variant_id': variant_id,
+                'product_name': pkg.get('product_name', ''),
+                'package_count': 0,
+                'lot_ids': set(),
+                'qty_lgs': 0.0,
+                'qty_rdt': 0.0,
+            }
+            grouped[variant_id] = row
+        row['package_count'] += 1
+        lot_id = pkg.get('lot_id')
+        if lot_id is not None:
+            row['lot_ids'].add(lot_id)
+        row['qty_lgs' if warehouse == 'LGS' else 'qty_rdt'] += float(pkg.get('quantity') or 0.0)
+
+    rows = []
+    for variant_id, row in grouped.items():
+        template_id = None
+        if template_of is not None:
+            try:
+                template_id = template_of(variant_id)
+            except Exception:
+                template_id = None
+        info = catalog.get(template_id) or {}
+        rows.append({
+            'variant_id': variant_id,
+            'product_name': row['product_name'],
+            'itemcode': info.get('itemcode', ''),
+            'supplier': info.get('supplier', ''),
+            'categorie': info.get('categorie', ''),
+            'package_count': row['package_count'],
+            'lot_count': len(row['lot_ids']),
+            'qty_lgs': row['qty_lgs'],
+            'qty_rdt': row['qty_rdt'],
+            'total_quantity': row['qty_lgs'] + row['qty_rdt'],
+        })
+
+    return sorted(rows, key=lambda r: (r['supplier'] or '\uffff', r['itemcode'], r['product_name']))
+
+
+def filter_external_warehouse_products(
+    rows: Sequence[Mapping],
+    search: str = '',
+    warehouses: Sequence[str] = EXT_WH_WAREHOUSES,
+) -> list[dict]:
+    """Client-side search (code or name) and warehouse filter for the browse table."""
+    wanted = set(warehouses)
+    if not wanted:
+        return []
+    needle = (search or '').strip().lower()
+    filtered = []
+    for row in rows:
+        itemcode = (row.get('itemcode') or '').lower()
+        product_name = (row.get('product_name') or '').lower()
+        if needle and needle not in itemcode and needle not in product_name:
+            continue
+        qty_by_warehouse = {'LGS': row.get('qty_lgs') or 0.0, 'RDT': row.get('qty_rdt') or 0.0}
+        if not any(qty_by_warehouse.get(warehouse, 0.0) > 0 for warehouse in wanted):
+            continue
+        filtered.append(row)
+    return filtered
+
+
 class InventoryService:
     def __init__(self, odoo_cache):
         self.odoo_cache = odoo_cache
@@ -194,14 +302,18 @@ class InventoryService:
         return self.build_stock_merge(trends, stocks)
 
     def get_orderable_packages(self, variant_id=None, target_warehouses=('LGS', 'RDT'), excluded_package_ids=None):
-        sq_fields = ["id", "inventory_quantity", "location_id", "lot_id", "on_hand", "package_id", "product_id", "product_reference_code",
-                     "quantity", "product_uom_id", "inventory_quantity_set", "warehouse_id"]
+        sq_fields = ORDERABLE_QUANT_FIELDS
         # Filter server-side in Odoo to avoid downloading all stock quants across the whole company
         domain = [('quantity', '>', 0), ('package_id', '!=', False)]
         if variant_id is not None:
             domain.append(('product_id', '=', variant_id))
         squants = self.odoo_api.extract_from_odoo("stock.quant", domain, sq_fields)
         return extract_available_packages(squants, target_warehouses=target_warehouses, variant_id=variant_id, excluded_package_ids=excluded_package_ids)
+
+    def get_external_warehouse_packages(self) -> list[dict]:
+        """Every packaged quant currently in LGS/RDT, regardless of sales history."""
+        squants = self.odoo_api.extract_from_odoo("stock.quant", EXT_WH_QUANT_DOMAIN, ORDERABLE_QUANT_FIELDS)
+        return extract_available_packages(squants, target_warehouses=EXT_WH_WAREHOUSES)
 
 
 
