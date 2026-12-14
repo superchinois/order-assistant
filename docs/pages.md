@@ -142,7 +142,27 @@ warehouses** (`LGS`, `RDT`), using `WarehouseItemsProjection` (cold/frozen suppl
 `FRAIS`/`SURGELES`). Produces `rapport_stocks_surg.xlsx` and a per-supplier drill-down
 table.
 
-In addition to reporting, the page includes an interactive **Transferts Odoo** workflow to transfer selected warehouse packages into main sales stock:
+The page has two item pickers, chosen with the **Article à transférer** selector:
+
+- **Stock entrepôt externe** (default) — lists every product with packaged stock in
+  LGS/RDT, including items that never sold or did not sell in the last 7 days, which
+  the coverage report (fed by the last-7-days sales) cannot show. One
+  server-side-filtered `stock.quant` read feeds a table (code, name, supplier,
+  category, packages, lots, qty per warehouse). A search box (code or name) and an
+  LGS/RDT filter narrow it; `🔄 Rafraîchir` reloads Odoo stock. Selecting a row opens
+  its package list below. The open item is pinned in session state: filtering,
+  sorting or searching never swaps the packages on screen, and `✖ Fermer l'article`
+  closes it. Counts are physical stock; packages already in an active transfer are
+  excluded only in the package list (with the 🚚 in-transit banner).
+- **Rapport de couverture** — the original sales-coverage flow: Excel report,
+  supplier summary, trend table, coverage cutoff and per-item sales chart.
+
+Both modes share the package editor and the selection recap, so the transfer
+workflow below is identical. `ext_wh_browse`/`ext_wh_catalog` are invalidated with
+`ext_wh_transfers`/`available_pkgs_*` when the report is generated, on
+`🔄 Rafraîchir`, and after any transfer write attempt.
+
+The page also includes an interactive **Transferts Odoo** workflow to transfer selected warehouse packages into main sales stock:
 1. **Selection & preflight** — choose orderable packages from LGS or RDT quants (excluding those already in transit), review the transfer parameters via a two-step preflight workflow.
 2. **Two-step transfer flow** — preflight inspects stock and validates picking types, exact quant source location, picking-type destination (`s/s/2_/Froid`), one picking per warehouse, full reservation without validation (`assigned`/Ready status with `result_package_id`), recovery behavior for pending pickings, and single-operator / single-quant assumptions.
 3. **Execution & recovery** — confirm creation, creating reserved pickings in Odoo, automatically clearing successfully transferred packages from selection and active cache, and retaining results for audit/recovery.

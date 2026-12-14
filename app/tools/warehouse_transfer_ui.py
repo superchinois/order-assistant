@@ -41,6 +41,8 @@ def build_picking_url(base_url: str | None, picking_id: int | None) -> str | Non
 
 def _invalidate_transfer_caches(state: MutableMapping) -> None:
     state.pop("ext_wh_transfers", None)
+    state.pop("ext_wh_browse", None)
+    state.pop("ext_wh_catalog", None)
     for key in list(state.keys()):
         if key.startswith("available_pkgs_"):
             del state[key]

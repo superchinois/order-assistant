@@ -12,13 +12,18 @@ from services.report_builder import ReportBuilder
 from data_connectors.sales_service import WarehouseItemsProjection
 from data_connectors.inventory_service import (
     InventoryService,
-    get_transferred_package_ids,
-    get_variant_transfer_summary,
+    build_ext_wh_catalog,
+    summarize_external_warehouse_products,
 )
 from services.warehouse_transfer_odoo import OdooWarehouseGateway
 from services.warehouse_transfer_service import WarehouseTransferService
+from tools.warehouse_browse import load_item_packages
+from tools.warehouse_browse_ui import render_browse_panel, render_item_packages
 from tools.warehouse_transfer_ui import render_warehouse_transfer_workflow
 import utils.forecast_utils as fu
+
+BROWSE_MODE = "Stock entrepôt externe"
+REPORT_MODE = "Rapport de couverture"
 
 output_cols = od.build_fields("""tmpl_id
 supplier
@@ -47,8 +52,10 @@ if "selected_packages" not in st.session_state:
 cutoff=5
 
 if st.button("Générer le rapport Excel"):
-    # Invalidate cached transfers and packages on report refresh
+    # Invalidate cached external-warehouse data on report refresh
     st.session_state.pop("ext_wh_transfers", None)
+    st.session_state.pop("ext_wh_browse", None)
+    st.session_state.pop("ext_wh_catalog", None)
     for key in list(st.session_state.keys()):
         if key.startswith("available_pkgs_"):
             del st.session_state[key]
@@ -77,7 +84,50 @@ if "report_xlsx_" in st.session_state:
     with cols[1]:
         st.write(st.session_state["report_generated_at_"].strftime("%H:%M:%S"))
 
-if "report_data_" in st.session_state:
+wh_mode = st.radio("Article à transférer :", [BROWSE_MODE, REPORT_MODE], index=0,
+                   horizontal=True, key="wh_picker_mode")
+
+if wh_mode == BROWSE_MODE:
+    odoo_cache_browse = init_odoo_cache()
+
+    def _transfers_provider():
+        return fu.get_ext_wh_transfers(
+            odoo_cache_browse._api, dt.datetime(dt.date.today().year, 1, 1))
+
+    if "ext_wh_browse" not in st.session_state:
+        inv_service = InventoryService(odoo_cache_browse)
+        catalog = build_ext_wh_catalog(inv_service.get_masterdata())
+        st.session_state["ext_wh_catalog"] = catalog
+        st.session_state["ext_wh_browse"] = summarize_external_warehouse_products(
+            inv_service.get_external_warehouse_packages(),
+            catalog,
+            template_of=lambda vid: (odoo_cache_browse.variants.by_id(vid) or {}).get('id'),
+        )
+
+    def _refresh_browse():
+        st.session_state.pop("ext_wh_browse", None)
+        st.session_state.pop("ext_wh_catalog", None)
+        st.session_state.pop("ext_wh_transfers", None)
+        st.session_state.pop("wh_browse_item", None)
+        for key in list(st.session_state.keys()):
+            if key.startswith("available_pkgs_"):
+                del st.session_state[key]
+        st.rerun()
+
+    opened = render_browse_panel(
+        st.session_state["ext_wh_browse"], st.session_state, on_refresh=_refresh_browse)
+    if opened:
+        opened_variant_id = int(opened["variant_id"])
+        packages, summary = load_item_packages(
+            opened_variant_id,
+            InventoryService(odoo_cache_browse),
+            _transfers_provider,
+            st.session_state,
+        )
+        render_item_packages(opened_variant_id, opened["product_name"],
+                             packages, summary, st.session_state)
+
+if wh_mode == REPORT_MODE and "report_data_" in st.session_state:
     summary, trends = st.session_state["report_data_"]
     df_event = st.dataframe(
         summary,
@@ -213,74 +263,19 @@ if "report_data_" in st.session_state:
                     selected_item_rows = df_raw.query(f"displayed_date=='{selected_category}'")
                     st.dataframe(selected_item_rows.loc[:, ['cardname', 'quantity']].sort_values(by=['quantity'], ascending=False))
 
-            # Package selection section for the selected item
-            st.subheader(f"📦 Colis disponibles en entrepôts externes (LGS / RDT) - {itemname}")
-
-            # Fetch active external warehouse transfers
-            cache_transfers_key = "ext_wh_transfers"
-            if cache_transfers_key not in st.session_state:
-                transfers_start_date = dt.datetime(dt.date.today().year, 1, 1)
-                st.session_state[cache_transfers_key] = fu.get_ext_wh_transfers(odoo_cache._api, transfers_start_date)
-            active_transfers = st.session_state[cache_transfers_key]
-
-            # In-transit transfer indicator for this variant
-            transfer_summary = get_variant_transfer_summary(active_transfers, variant_id)
-            pkg_cnt = transfer_summary["package_count"]
-            tot_qty = transfer_summary["total_quantity"]
-            if pkg_cnt > 0 and tot_qty > 0:
-                st.info(f"🚚 **En cours de transfert :** {pkg_cnt} colis ({tot_qty:.2f}) actuellement en transit depuis les entrepôts externes (exclus de la liste ci-dessous).")
-            elif pkg_cnt > 0:
-                st.info(f"🚚 **En cours de transfert :** {pkg_cnt} colis actuellement en transit depuis les entrepôts externes (exclus de la liste ci-dessous).")
-            elif tot_qty > 0:
-                st.info(f"🚚 **En cours de transfert :** {tot_qty:.2f} unités actuellement en transit depuis les entrepôts externes.")
-
-            # Exclude packages that are already subject to an active transfer
-            transferred_pkg_ids = get_transferred_package_ids(active_transfers)
-
-            # Cache packages for the selected item in session_state so toggling rows doesn't trigger Odoo RPC
-            cache_pkgs_key = f"available_pkgs_{variant_id}"
-            if cache_pkgs_key not in st.session_state:
-                inv_service = InventoryService(odoo_cache)
-                st.session_state[cache_pkgs_key] = inv_service.get_orderable_packages(
-                    variant_id=variant_id, excluded_package_ids=transferred_pkg_ids
-                )
-            available_pkgs = st.session_state[cache_pkgs_key]
-
-            if available_pkgs:
-                df_pkgs = pd.DataFrame(available_pkgs)
-                df_pkgs["Sélectionné"] = df_pkgs["quant_id"].apply(
-                    lambda qid: qid in st.session_state["selected_packages"]
-                )
-
-                cols_to_show = ["Sélectionné", "warehouse", "package_name", "lot_name", "quantity", "uom", "location_name"]
-                edited_pkgs = st.data_editor(
-                    df_pkgs[cols_to_show].rename(columns={
-                        "warehouse": "Entrepôt",
-                        "package_name": "Colis",
-                        "lot_name": "Lot",
-                        "quantity": "Quantité",
-                        "uom": "Unité",
-                        "location_name": "Emplacement",
-                    }),
-                    disabled=["Entrepôt", "Colis", "Lot", "Quantité", "Unité", "Emplacement"],
-                    key=f"editor_pkgs_{variant_id}",
-                    hide_index=True,
-                    use_container_width=True,
-                )
-
-                # Sync changes into st.session_state["selected_packages"]
-                for idx, row in edited_pkgs.iterrows():
-                    pkg_data = available_pkgs[idx]
-                    qid = pkg_data["quant_id"]
-                    is_selected = row["Sélectionné"]
-                    if is_selected and qid not in st.session_state["selected_packages"]:
-                        st.session_state["selected_packages"][qid] = pkg_data
-                    elif not is_selected and qid in st.session_state["selected_packages"]:
-                        del st.session_state["selected_packages"][qid]
-            else:
-                st.info(f"Aucun colis identifié disponible pour cet article dans LGS ou RDT.")
+            packages, summary = load_item_packages(
+                variant_id,
+                InventoryService(odoo_cache),
+                lambda: fu.get_ext_wh_transfers(
+                    odoo_cache._api, dt.datetime(dt.date.today().year, 1, 1)),
+                st.session_state,
+            )
+            render_item_packages(variant_id, itemname, packages, summary, st.session_state)
     else:
         st.info("Sélectionnez un ou plusieurs fournisseurs dans le tableau ci-dessus pour afficher leurs articles.")
+
+if wh_mode == REPORT_MODE and "report_data_" not in st.session_state:
+    st.info("Générez le rapport Excel pour afficher la couverture de stock et ses articles.")
 
 # Display summary of selected packages at the bottom of the page
 if st.session_state.get("selected_packages"):
