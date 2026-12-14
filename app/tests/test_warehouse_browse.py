@@ -216,6 +216,9 @@ class _FakeStreamlitState:
         self.selection = []
         self.dataframe_calls = []
         self.info_calls = []
+        self.editor_transform = None
+        self.editor_calls = []
+        self.editor_kwargs = {}
 
     def text_input(self, label, **kwargs):
         return self.text_input_value
@@ -242,14 +245,24 @@ class _FakeStreamlitState:
     def rerun(self):
         raise SystemExit('RERUN')
 
+    def subheader(self, text):
+        pass
 
-class BrowsePanelTest(unittest.TestCase):
+    def data_editor(self, data, **kwargs):
+        self.editor_calls.append(data)
+        self.editor_kwargs.update(kwargs)
+        if self.editor_transform is not None:
+            return self.editor_transform(data)
+        return data
+
+
+class _PanelTestCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.fake = _FakeStreamlitState()
         cls.fake_st = types.ModuleType('streamlit')
         for name in ('text_input', 'multiselect', 'columns', 'button', 'caption',
-                     'dataframe', 'info', 'rerun'):
+                     'dataframe', 'info', 'rerun', 'subheader', 'data_editor'):
             setattr(cls.fake_st, name, getattr(cls.fake, name))
         cls._patcher = mock.patch.dict(sys.modules, {'streamlit': cls.fake_st})
         cls._patcher.start()
@@ -260,6 +273,13 @@ class BrowsePanelTest(unittest.TestCase):
     def tearDownClass(cls):
         cls._patcher.stop()
         sys.modules.pop('tools.warehouse_browse_ui', None)
+
+    def setUp(self):
+        self.fake.reset()
+        self.state = {'selected_packages': {}}
+
+
+class BrowsePanelTest(_PanelTestCase):
 
     ROWS = [
         {'variant_id': 500, 'product_name': '[323045] FRITE 517', 'itemcode': '323045',
@@ -272,7 +292,7 @@ class BrowsePanelTest(unittest.TestCase):
 
     def setUp(self):
         self.fake.reset()
-        self.state = {}
+        self.state = {'selected_packages': {}}
 
     def test_renders_the_filtered_table_and_returns_the_opened_row(self):
         self.fake.text_input_value = 'frite'
@@ -328,6 +348,39 @@ class BrowsePanelTest(unittest.TestCase):
             self.ROWS, self.state, on_refresh=lambda: called.append(True)))
         self.assertEqual(called, [True])
         self.assertEqual(self.fake.dataframe_calls, [])
+
+
+class ItemPackagesTest(_PanelTestCase):
+    PKG = {'quant_id': 1, 'warehouse': 'LGS', 'package_id': 501, 'package_name': 'PACK-501',
+           'lot_id': 301, 'lot_name': 'LOT-301', 'quantity': 216.0, 'uom': 'kg',
+           'product_id': 500, 'product_name': '[323045] FRITE 517',
+           'location_id': 28, 'location_name': 'LGS/Stock', 'product_uom_id': 1}
+
+    def test_selecting_a_package_adds_it_to_selected_packages(self):
+        self.fake.editor_transform = lambda df: df.assign(Sélectionné=df['Colis'] == 'PACK-501')
+        self.ui.render_item_packages(500, '[323045] FRITE 517', [self.PKG],
+                                     {'package_count': 0, 'total_quantity': 0.0}, self.state)
+        self.assertIn(1, self.state['selected_packages'])
+        self.assertEqual(self.state['selected_packages'][1]['package_id'], 501)
+        self.assertEqual(self.fake.editor_kwargs['key'], 'editor_pkgs_500')
+
+    def test_deselecting_removes_the_package(self):
+        self.state['selected_packages'][1] = self.PKG
+        self.fake.editor_transform = lambda df: df.assign(Sélectionné=False)
+        self.ui.render_item_packages(500, 'X', [self.PKG],
+                                     {'package_count': 0, 'total_quantity': 0.0}, self.state)
+        self.assertNotIn(1, self.state['selected_packages'])
+
+    def test_empty_package_list_shows_info(self):
+        self.ui.render_item_packages(500, 'X', [],
+                                     {'package_count': 0, 'total_quantity': 0.0}, self.state)
+        self.assertTrue(any('Aucun colis' in str(c) for c in self.fake.info_calls))
+        self.assertEqual(self.fake.editor_calls, [])
+
+    def test_in_transit_banner_is_rendered(self):
+        self.ui.render_item_packages(500, 'X', [],
+                                     {'package_count': 2, 'total_quantity': 15.0}, self.state)
+        self.assertTrue(any('En cours de transfert' in str(c) for c in self.fake.info_calls))
 
 
 if __name__ == '__main__':

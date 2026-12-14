@@ -73,3 +73,61 @@ def render_browse_panel(
         if row.get('variant_id') == pinned:
             return row
     return None
+
+
+def render_item_packages(
+    variant_id: int,
+    item_name: str,
+    available_packages: Sequence[Mapping],
+    transfer_summary: Mapping,
+    state: MutableMapping,
+) -> None:
+    """Render the package picker of one item and sync it into the selection.
+
+    Shared by the browse panel and the coverage report so both modes exclude
+    in-transit packages and write to ``state["selected_packages"]`` the same way.
+    """
+    st.subheader(f"📦 Colis disponibles en entrepôts externes (LGS / RDT) - {item_name}")
+
+    pkg_cnt = transfer_summary['package_count']
+    tot_qty = transfer_summary['total_quantity']
+    if pkg_cnt > 0 and tot_qty > 0:
+        st.info(f"🚚 **En cours de transfert :** {pkg_cnt} colis ({tot_qty:.2f}) actuellement en transit depuis les entrepôts externes (exclus de la liste ci-dessous).")
+    elif pkg_cnt > 0:
+        st.info(f"🚚 **En cours de transfert :** {pkg_cnt} colis actuellement en transit depuis les entrepôts externes (exclus de la liste ci-dessous).")
+    elif tot_qty > 0:
+        st.info(f"🚚 **En cours de transfert :** {tot_qty:.2f} unités actuellement en transit depuis les entrepôts externes.")
+
+    if not available_packages:
+        st.info("Aucun colis identifié disponible pour cet article dans LGS ou RDT.")
+        return
+
+    df_pkgs = pd.DataFrame(available_packages)
+    df_pkgs['Sélectionné'] = df_pkgs['quant_id'].apply(
+        lambda qid: qid in state['selected_packages'])
+
+    cols_to_show = ["Sélectionné", "warehouse", "package_name", "lot_name",
+                    "quantity", "uom", "location_name"]
+    edited_pkgs = st.data_editor(
+        df_pkgs[cols_to_show].rename(columns={
+            "warehouse": "Entrepôt",
+            "package_name": "Colis",
+            "lot_name": "Lot",
+            "quantity": "Quantité",
+            "uom": "Unité",
+            "location_name": "Emplacement",
+        }),
+        disabled=["Entrepôt", "Colis", "Lot", "Quantité", "Unité", "Emplacement"],
+        key=f"editor_pkgs_{variant_id}",
+        hide_index=True,
+        use_container_width=True,
+    )
+
+    for idx, row in edited_pkgs.iterrows():
+        pkg_data = available_packages[idx]
+        qid = pkg_data["quant_id"]
+        is_selected = row["Sélectionné"]
+        if is_selected and qid not in state["selected_packages"]:
+            state["selected_packages"][qid] = pkg_data
+        elif not is_selected and qid in state["selected_packages"]:
+            del state["selected_packages"][qid]
