@@ -70,6 +70,7 @@ class WarehouseTransferGateway(Protocol):
     def create_picking(self, values: dict) -> int: ...
     def create_moves(self, values: list[dict]) -> list[int]: ...
     def create_move_lines(self, values: list[dict]) -> list[int]: ...
+    def write_move_lines(self, line_ids: Sequence[int], values: dict) -> None: ...
     def confirm_picking(self, picking_id: int) -> None: ...
     def assign_picking(self, picking_id: int) -> None: ...
     def get_picking_snapshot(self, picking_id: int) -> dict: ...
@@ -275,9 +276,62 @@ def verify_snapshot(
     return True, None
 
 
+def existing_lines_by_package(snapshot: dict) -> dict[int, dict]:
+    """Index a picking snapshot's move lines by source package id."""
+    lines = {}
+    for move_line in snapshot.get('move_lines', []) or []:
+        package_id = normalize_many2one(move_line.get('package_id'))
+        if package_id is not None and package_id not in lines:
+            lines[package_id] = move_line
+    return lines
+
+
 class WarehouseTransferService:
     def __init__(self, gateway: WarehouseTransferGateway):
         self.gateway = gateway
+
+    def _bind_reviewed_lines(
+        self,
+        request: WarehouseTransferRequest,
+        review: WarehouseReview,
+        move_map: Mapping[tuple, int],
+        picking_id: int,
+        snapshot: dict,
+    ) -> None:
+        """Make the picking carry exactly the reviewed package lines.
+
+        Odoo picking types configured with ``reservation_method='at_confirm'``
+        reserve stock during ``action_confirm`` and create their own
+        ``stock.move.line`` records for the reserved packages. Creating the
+        reviewed lines on top of them duplicates every line and double-reserves
+        the quants, so a matching existing line is adopted (its destination
+        package is set) and only unmatched reviewed packages are created.
+        """
+        existing = existing_lines_by_package(snapshot)
+        missing_values = []
+        for line in request.lines:
+            match = existing.get(line.package_id)
+            if match is not None:
+                if normalize_many2one(match.get('result_package_id')) != line.package_id:
+                    self.gateway.write_move_lines([match['id']], {'result_package_id': line.package_id})
+                continue
+            key = (line.product_id, line.source_location_id, line.uom_id)
+            missing_values.append({
+                'move_id': move_map[key],
+                'picking_id': picking_id,
+                'quant_id': line.quant_id,
+                'product_id': line.product_id,
+                'quantity': line.quantity,
+                'product_uom_id': line.uom_id,
+                'location_id': line.source_location_id,
+                'location_dest_id': review.destination_location_id,
+                'package_id': line.package_id,
+                'result_package_id': line.package_id,
+                'lot_id': line.lot_id if line.lot_id is not None else False,
+            })
+
+        if missing_values:
+            self.gateway.create_move_lines(missing_values)
 
     def preflight(
         self,
@@ -611,6 +665,10 @@ class WarehouseTransferService:
 
                     if state == 'draft':
                         self.gateway.confirm_picking(picking_id)
+                        # Confirmation may auto-reserve (reservation_method
+                        # 'at_confirm') and create the package lines.
+                        snapshot = self.gateway.get_picking_snapshot(picking_id)
+                        state = snapshot.get('state')
 
                     existing_lines = snapshot.get('move_lines', [])
                     existing_pkgs = {unwrap(el.get('package_id')) for el in existing_lines if el.get('package_id')}
@@ -627,28 +685,7 @@ class WarehouseTransferService:
                         ))
                         continue
 
-                    missing_line_values = []
-                    for line in req.lines:
-                        if line.package_id not in existing_pkgs:
-                            key = (line.product_id, line.source_location_id, line.uom_id)
-                            move_id = move_map.get(key)
-                            missing_line_values.append({
-                                'move_id': move_id,
-                                'picking_id': picking_id,
-                                'quant_id': line.quant_id,
-                                'product_id': line.product_id,
-                                'quantity': line.quantity,
-                                'product_uom_id': line.uom_id,
-                                'location_id': line.source_location_id,
-                                'location_dest_id': review.destination_location_id,
-                                'package_id': line.package_id,
-                                'result_package_id': line.package_id,
-                                'lot_id': line.lot_id if line.lot_id is not None else False,
-                            })
-
-                    if missing_line_values:
-                        self.gateway.create_move_lines(missing_line_values)
-
+                    self._bind_reviewed_lines(req, review, move_map, picking_id, snapshot)
                     self.gateway.assign_picking(picking_id)
                     final_snapshot = self.gateway.get_picking_snapshot(picking_id)
                     ok, err = verify_snapshot(final_snapshot, req, review.destination_location_id)
@@ -700,26 +737,10 @@ class WarehouseTransferService:
                     move_map = {k: mid for k, mid in zip(group_keys, move_ids)}
 
                     self.gateway.confirm_picking(picking_id)
-
-                    line_values = []
-                    for line in req.lines:
-                        key = (line.product_id, line.source_location_id, line.uom_id)
-                        move_id = move_map[key]
-                        line_values.append({
-                            'move_id': move_id,
-                            'picking_id': picking_id,
-                            'quant_id': line.quant_id,
-                            'product_id': line.product_id,
-                            'quantity': line.quantity,
-                            'product_uom_id': line.uom_id,
-                            'location_id': line.source_location_id,
-                            'location_dest_id': review.destination_location_id,
-                            'package_id': line.package_id,
-                            'result_package_id': line.package_id,
-                            'lot_id': line.lot_id if line.lot_id is not None else False,
-                        })
-
-                    self.gateway.create_move_lines(line_values)
+                    # Odoo may have created its own reservation lines at
+                    # confirm; adopt them instead of adding a duplicate set.
+                    confirmed_snapshot = self.gateway.get_picking_snapshot(picking_id)
+                    self._bind_reviewed_lines(req, review, move_map, picking_id, confirmed_snapshot)
                     self.gateway.assign_picking(picking_id)
 
                     final_snapshot = self.gateway.get_picking_snapshot(picking_id)

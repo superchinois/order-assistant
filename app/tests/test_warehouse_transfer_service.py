@@ -49,6 +49,7 @@ class FakeGateway:
         self.created_move_lines = []
         self.assign_calls = []
         self.methods = []
+        self.written_move_lines = []
         self.existing_by_origin = []
         self.snapshot_override = None
         self.fail_create_for = None
@@ -157,6 +158,13 @@ class FakeGateway:
         if picking_id in self.pickings_store:
             self.pickings_store[picking_id]['state'] = 'confirmed'
 
+    def write_move_lines(self, line_ids: list[int], values: dict) -> None:
+        self.methods.append('write_move_lines')
+        self.written_move_lines.append((list(line_ids), dict(values)))
+        for lid in line_ids:
+            if lid in self.move_lines_store:
+                self.move_lines_store[lid].update(values)
+
     def assign_picking(self, picking_id: int) -> None:
         self.methods.append('assign_picking')
         self.assign_calls.append(picking_id)
@@ -211,6 +219,62 @@ class FakeGateway:
             'moves': [],
             'move_lines': [],
         }
+
+
+class AutoReserveGateway(FakeGateway):
+    """Fake Odoo picking types configured with ``reservation_method='at_confirm'``.
+
+    Odoo 18 reserves stock during ``picking.action_confirm`` for these picking
+    types: it creates one ``stock.move.line`` per reserved quant/package,
+    without a destination package. The transfer service must adopt those lines
+    instead of creating a duplicate set.
+    """
+
+    def confirm_picking(self, picking_id: int) -> None:
+        super().confirm_picking(picking_id)
+        picking = self.pickings_store.get(picking_id)
+        if not picking:
+            return
+        for move_id in list(picking.get('move_ids', [])):
+            move = self.moves_store.get(move_id)
+            if not move:
+                continue
+            product_id = move['product_id'][0]
+            location_id = move['location_id']
+            remaining = float(move['product_uom_qty'])
+            candidates = [
+                q for q in self.quants.values()
+                if q['product_id'][0] == product_id
+                and q['location_id'][0] == location_id
+                and q.get('package_id')
+                and float(q.get('quantity', 0)) > 0
+            ]
+            for quant in sorted(candidates, key=lambda q: q['id']):
+                if remaining <= 0:
+                    break
+                qty = min(float(quant['quantity']), remaining)
+                remaining -= qty
+                self._add_reserved_line(picking, move_id, move, quant, qty)
+
+    def _add_reserved_line(self, picking, move_id, move, quant, qty):
+        mlid = self._next_mlid
+        self._next_mlid += 1
+        self.move_lines_store[mlid] = {
+            'id': mlid,
+            'move_id': move_id,
+            'product_id': [quant['product_id'][0], 'Prod'],
+            'package_id': [quant['package_id'][0], 'Pkg'],
+            'result_package_id': False,
+            'lot_id': quant['lot_id'],
+            'location_id': quant['location_id'][0],
+            'location_dest_id': move['location_dest_id'],
+            'quantity': qty,
+            'product_uom_id': move['product_uom'],
+            'quant_id': None,
+            'state': 'assigned',
+        }
+        picking.setdefault('move_line_ids', []).append(mlid)
+        picking['state'] = 'assigned'
 
 
 def make_request(token='tok-1', warehouse='LGS', picking_type_id=14, quant_id=1001,
@@ -837,6 +901,128 @@ class TestWarehouseTransferService(unittest.TestCase):
         self.assertTrue(review.blocked)
         self.assertIn('Quantité disponible insuffisante', ' '.join(review.issues))
 
+
+class TestAutoReserveAtConfirm(unittest.TestCase):
+    """Odoo 'at_confirm' picking types auto-create move lines during confirm.
+
+    Regression: the service used to create its own package lines after
+    ``action_confirm``, which doubled every line (and the quant reservations)
+    and made the read-back verification fail on a perfectly valid picking.
+    """
+
+    def _two_package_lgs_request(self, token='tok-auto'):
+        return WarehouseTransferRequest(
+            warehouse='LGS',
+            picking_type_id=14,
+            lines=(
+                TransferLine(
+                    quant_id=8148, product_id=101, product_name='Prod 1',
+                    package_id=822, lot_id=301, source_location_id=103,
+                    quantity=216.0, uom_id=1, warehouse='LGS',
+                ),
+                TransferLine(
+                    quant_id=8149, product_id=101, product_name='Prod 1',
+                    package_id=859, lot_id=301, source_location_id=103,
+                    quantity=252.0, uom_id=1, warehouse='LGS',
+                ),
+            ),
+            request_token=token,
+        )
+
+    def test_execute_adopts_auto_reserved_lines_instead_of_duplicating(self):
+        gateway = AutoReserveGateway()
+        # Reserve only the two reviewed packages at LGS/Stock/Row1.
+        gateway.quants = {k: v for k, v in gateway.quants.items() if k in (8148, 8149)}
+        service = WarehouseTransferService(gateway)
+
+        result = service.execute([self._two_package_lgs_request()])[0]
+
+        self.assertTrue(result.success, result.error)
+        self.assertEqual(len(gateway.move_lines_store), 2)
+        self.assertEqual(gateway.created_move_lines, [])
+        packages = sorted(line['package_id'][0] for line in gateway.move_lines_store.values())
+        self.assertEqual(packages, [822, 859])
+        for line in gateway.move_lines_store.values():
+            self.assertEqual(line['result_package_id'], line['package_id'][0])
+        self.assertEqual(gateway.assign_calls, [900])
+
+    def test_draft_recovery_adopts_auto_reserved_lines_after_confirm(self):
+        gateway = AutoReserveGateway()
+        service = WarehouseTransferService(gateway)
+        request = WarehouseTransferRequest(
+            warehouse='LGS',
+            picking_type_id=14,
+            lines=(
+                TransferLine(
+                    quant_id=1001, product_id=101, product_name='Prod 1',
+                    package_id=501, lot_id=301, source_location_id=103,
+                    quantity=10.0, uom_id=1, warehouse='LGS',
+                ),
+            ),
+            request_token='tok-draft',
+        )
+        gateway.existing_by_origin = [{
+            'id': 960,
+            'name': 'LGS/OUT/960',
+            'state': 'draft',
+            'origin': request.origin,
+            'picking_type_id': 14,
+            'location_dest_id': [93, 's/s/2_/Froid'],
+            'move_ids': [5010],
+            'move_line_ids': [],
+            'moves': [{
+                'id': 5010,
+                'product_id': [101, 'Prod 1'],
+                'product_uom_qty': 10.0,
+                'product_uom': 1,
+                'location_id': 103,
+                'location_dest_id': 93,
+            }],
+            'move_lines': [],
+        }]
+        gateway.pickings_store[960] = gateway.existing_by_origin[0]
+        gateway.moves_store[5010] = {
+            'id': 5010,
+            'product_id': [101, 'Prod 1'],
+            'product_uom_qty': 10.0,
+            'product_uom': 1,
+            'location_id': 103,
+            'location_dest_id': 93,
+            'state': 'draft',
+        }
+
+        result = service.execute([request])[0]
+
+        self.assertTrue(result.success, result.error)
+        self.assertEqual(len(gateway.move_lines_store), 1)
+        self.assertEqual(gateway.created_move_lines, [])
+        line = next(iter(gateway.move_lines_store.values()))
+        self.assertEqual(line['package_id'][0], 501)
+        self.assertEqual(line['result_package_id'], 501)
+
+    def test_manual_reservation_still_creates_the_reviewed_lines(self):
+        gateway = FakeGateway()  # confirm does not auto-reserve here
+        service = WarehouseTransferService(gateway)
+        request = WarehouseTransferRequest(
+            warehouse='LGS',
+            picking_type_id=14,
+            lines=(
+                TransferLine(
+                    quant_id=1001, product_id=101, product_name='Prod 1',
+                    package_id=501, lot_id=301, source_location_id=103,
+                    quantity=10.0, uom_id=1, warehouse='LGS',
+                ),
+            ),
+            request_token='tok-manual',
+        )
+
+        result = service.execute([request])[0]
+
+        self.assertTrue(result.success, result.error)
+        self.assertEqual(len(gateway.created_move_lines), 1)
+        line = gateway.created_move_lines[0]
+        self.assertEqual(line['package_id'], 501)
+        self.assertEqual(line['result_package_id'], 501)
 
 
 if __name__ == '__main__':
