@@ -1,4 +1,8 @@
+import contextlib
+import sys
+import types
 import unittest
+from unittest import mock
 
 import pandas as pd
 
@@ -7,6 +11,11 @@ from data_connectors.inventory_service import (
     build_ext_wh_catalog,
     filter_external_warehouse_products,
     summarize_external_warehouse_products,
+)
+from tools.warehouse_browse import (
+    filter_signature,
+    load_item_packages,
+    open_item_from_selection,
 )
 
 
@@ -151,6 +160,174 @@ class GetExternalWarehousePackagesTest(unittest.TestCase):
                  'product_uom_id': [1, 'kg']}]
         service = InventoryService(FakeCache(rows))
         self.assertEqual(service.get_external_warehouse_packages()[0]['warehouse'], 'RDT')
+
+
+class SignatureTest(unittest.TestCase):
+    def test_signature_is_stable_trimmed_and_order_insensitive(self):
+        self.assertEqual(filter_signature('Frite ', ['RDT', 'LGS']),
+                         filter_signature('frite', ['LGS', 'RDT']))
+        self.assertNotEqual(filter_signature('frite', ['LGS', 'RDT']),
+                            filter_signature('filt', ['LGS', 'RDT']))
+
+
+class OpenItemTest(unittest.TestCase):
+    ROWS = [{'variant_id': 500}, {'variant_id': 600}]
+
+    def test_returns_the_selected_row(self):
+        self.assertEqual(open_item_from_selection([1], self.ROWS), self.ROWS[1])
+
+    def test_no_or_out_of_range_selection_returns_none(self):
+        self.assertIsNone(open_item_from_selection([], self.ROWS))
+        self.assertIsNone(open_item_from_selection([5], self.ROWS))
+
+
+class LoadItemPackagesTest(unittest.TestCase):
+    class Service:
+        def __init__(self, calls):
+            self.calls = calls
+
+        def get_orderable_packages(self, variant_id=None, excluded_package_ids=None):
+            self.calls.append((variant_id, excluded_package_ids))
+            return [{'quant_id': 7, 'package_id': 501}]
+
+    def test_caches_packages_and_transfers_and_excludes_in_transit(self):
+        state = {'selected_packages': {}}
+        calls = []
+        transfers = [{'package_id': [501, 'PACK'], 'product_id': [500, 'P'], 'quantity': 10.0}]
+        packages, summary = load_item_packages(
+            500, self.Service(calls), lambda: transfers, state)
+        self.assertEqual(calls, [(500, {501})])
+        self.assertEqual(packages, [{'quant_id': 7, 'package_id': 501}])
+        self.assertEqual(summary, {'package_count': 1, 'total_quantity': 10.0})
+        self.assertIn('available_pkgs_500', state)
+        self.assertEqual(state['ext_wh_transfers'], transfers)
+
+        packages2, _ = load_item_packages(
+            500, self.Service(calls), lambda: self.fail('transfers must be cached'), state)
+        self.assertEqual(packages2, packages)
+        self.assertEqual(len(calls), 1)
+
+
+class _FakeStreamlitState:
+    def reset(self):
+        self.text_input_value = ''
+        self.multiselect_value = ['LGS', 'RDT']
+        self.button_returns = {}
+        self.selection = []
+        self.dataframe_calls = []
+        self.info_calls = []
+
+    def text_input(self, label, **kwargs):
+        return self.text_input_value
+
+    def multiselect(self, label, options, **kwargs):
+        return self.multiselect_value
+
+    def columns(self, spec):
+        return [contextlib.nullcontext() for _ in spec]
+
+    def button(self, label, **kwargs):
+        return self.button_returns.get(label, False)
+
+    def caption(self, text):
+        pass
+
+    def info(self, text):
+        self.info_calls.append(text)
+
+    def dataframe(self, data, **kwargs):
+        self.dataframe_calls.append((data, kwargs))
+        return types.SimpleNamespace(selection={'rows': self.selection})
+
+    def rerun(self):
+        raise SystemExit('RERUN')
+
+
+class BrowsePanelTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.fake = _FakeStreamlitState()
+        cls.fake_st = types.ModuleType('streamlit')
+        for name in ('text_input', 'multiselect', 'columns', 'button', 'caption',
+                     'dataframe', 'info', 'rerun'):
+            setattr(cls.fake_st, name, getattr(cls.fake, name))
+        cls._patcher = mock.patch.dict(sys.modules, {'streamlit': cls.fake_st})
+        cls._patcher.start()
+        import tools.warehouse_browse_ui as ui
+        cls.ui = ui
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._patcher.stop()
+        sys.modules.pop('tools.warehouse_browse_ui', None)
+
+    ROWS = [
+        {'variant_id': 500, 'product_name': '[323045] FRITE 517', 'itemcode': '323045',
+         'supplier': 'FRANSA', 'categorie': 'SURGELES', 'package_count': 3,
+         'lot_count': 2, 'qty_lgs': 432.0, 'qty_rdt': 10.0, 'total_quantity': 442.0},
+        {'variant_id': 600, 'product_name': '[324070] FILET DE POULET', 'itemcode': '324070',
+         'supplier': '', 'categorie': '', 'package_count': 1, 'lot_count': 0,
+         'qty_lgs': 0.0, 'qty_rdt': 5.0, 'total_quantity': 5.0},
+    ]
+
+    def setUp(self):
+        self.fake.reset()
+        self.state = {}
+
+    def test_renders_the_filtered_table_and_returns_the_opened_row(self):
+        self.fake.text_input_value = 'frite'
+        self.fake.multiselect_value = ['LGS']
+        self.fake.selection = [0]
+        opened = self.ui.render_browse_panel(self.ROWS, self.state, on_refresh=lambda: None)
+        self.assertEqual(opened['variant_id'], 500)
+        self.assertEqual(self.state['wh_browse_item'], 500)
+        data, kwargs = self.fake.dataframe_calls[-1]
+        self.assertEqual(len(data), 1)
+        self.assertTrue(kwargs['key'].startswith('browse_wh_'))
+        self.assertEqual(kwargs['selection_mode'], 'single-row')
+        self.assertEqual(kwargs['on_select'], 'rerun')
+
+    def test_table_key_changes_with_the_filter_so_a_stale_row_index_cannot_retarget(self):
+        self.ui.render_browse_panel(self.ROWS, self.state, on_refresh=lambda: None)
+        first_key = self.fake.dataframe_calls[-1][1]['key']
+        self.fake.text_input_value = 'frite'
+        self.ui.render_browse_panel(self.ROWS, self.state, on_refresh=lambda: None)
+        second_key = self.fake.dataframe_calls[-1][1]['key']
+        self.assertNotEqual(first_key, second_key)
+
+    def test_open_item_survives_a_filter_that_no_longer_matches_it(self):
+        self.fake.selection = [1]  # variant 600
+        self.ui.render_browse_panel(self.ROWS, self.state, on_refresh=lambda: None)
+        self.fake.selection = []
+        self.fake.text_input_value = 'frite'  # only variant 500 matches now
+        opened = self.ui.render_browse_panel(self.ROWS, self.state, on_refresh=lambda: None)
+        self.assertEqual(opened['variant_id'], 600)
+
+    def test_close_action_clears_the_open_item(self):
+        self.state['wh_browse_item'] = 500
+        self.fake.button_returns[self.ui.CLOSE_LABEL] = True
+        self.assertIsNone(self.ui.render_browse_panel(
+            self.ROWS, self.state, on_refresh=lambda: None))
+        self.assertNotIn('wh_browse_item', self.state)
+
+    def test_no_selection_opens_nothing(self):
+        self.fake.selection = []
+        self.assertIsNone(self.ui.render_browse_panel(self.ROWS, self.state, on_refresh=lambda: None))
+
+    def test_empty_filter_shows_an_info_and_an_empty_table(self):
+        self.fake.text_input_value = 'zzz'
+        self.ui.render_browse_panel(self.ROWS, self.state, on_refresh=lambda: None)
+        self.assertTrue(any('Aucun article' in str(c) for c in self.fake.info_calls))
+        data, _kwargs = self.fake.dataframe_calls[-1]
+        self.assertEqual(len(data), 0)
+
+    def test_refresh_click_calls_the_callback_and_skips_the_table(self):
+        called = []
+        self.fake.button_returns[self.ui.REFRESH_LABEL] = True
+        self.assertIsNone(self.ui.render_browse_panel(
+            self.ROWS, self.state, on_refresh=lambda: called.append(True)))
+        self.assertEqual(called, [True])
+        self.assertEqual(self.fake.dataframe_calls, [])
 
 
 if __name__ == '__main__':
