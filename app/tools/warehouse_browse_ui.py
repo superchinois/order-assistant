@@ -3,7 +3,7 @@ import streamlit as st
 from typing import Callable, Mapping, MutableMapping, Sequence
 
 from data_connectors.inventory_service import filter_external_warehouse_products
-from tools.warehouse_browse import filter_signature, open_item_from_selection
+from tools.warehouse_browse import filter_signature, open_item_from_selection, rows_signature
 
 DISPLAY_COLUMNS = {
     'product_name': 'Article',
@@ -58,7 +58,7 @@ def render_browse_panel(
 
     event = st.dataframe(
         _display_frame(filtered),
-        key=f"browse_wh_{filter_signature(search, warehouses)}",
+        key=f"browse_wh_{filter_signature(search, warehouses)}_{rows_signature(filtered)}",
         on_select='rerun',
         selection_mode='single-row',
         hide_index=True,

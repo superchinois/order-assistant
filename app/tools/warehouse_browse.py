@@ -13,6 +13,16 @@ def filter_signature(search: str, warehouses: Sequence[str]) -> str:
     return hashlib.sha1(raw.encode('utf-8')).hexdigest()[:8]
 
 
+def rows_signature(rows: Sequence[Mapping]) -> str:
+    """Stable identity of the displayed row set, used to key its widget.
+
+    The table selection is positional, so a re-read that changes the rows must
+    start a fresh widget: otherwise a stale index could resolve to another item.
+    """
+    raw = ','.join(str(row.get('variant_id')) for row in rows)
+    return hashlib.sha1(raw.encode('utf-8')).hexdigest()[:8]
+
+
 def open_item_from_selection(selected_rows: Sequence[int], rows: Sequence[Mapping]) -> Mapping | None:
     """Return the row selected in the table currently on screen, or None."""
     if not selected_rows:

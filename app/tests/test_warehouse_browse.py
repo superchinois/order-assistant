@@ -315,6 +315,13 @@ class BrowsePanelTest(_PanelTestCase):
         second_key = self.fake.dataframe_calls[-1][1]['key']
         self.assertNotEqual(first_key, second_key)
 
+    def test_table_key_changes_when_the_rows_change_so_a_refresh_cannot_retarget(self):
+        self.ui.render_browse_panel(self.ROWS, self.state, on_refresh=lambda: None)
+        first_key = self.fake.dataframe_calls[-1][1]['key']
+        self.ui.render_browse_panel(self.ROWS[:1], self.state, on_refresh=lambda: None)
+        second_key = self.fake.dataframe_calls[-1][1]['key']
+        self.assertNotEqual(first_key, second_key)
+
     def test_open_item_survives_a_filter_that_no_longer_matches_it(self):
         self.fake.selection = [1]  # variant 600
         self.ui.render_browse_panel(self.ROWS, self.state, on_refresh=lambda: None)
