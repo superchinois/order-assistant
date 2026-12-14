@@ -71,7 +71,8 @@ select a product that is not in the sales table**.
 - Streamlit 1.60, `st.dataframe(..., on_select="rerun")` for row selection,
   `st.session_state` for caches — same idioms as the current page.
 - The browse read must be filtered server-side on
-  `location_id.complete_name` (`=like "LGS/%"` / `=like "RDT/%"`), plus
+  `location_id.complete_name` (`=like "LGS%"` / `=like "RDT%"` — no slash after
+  the prefix, since RDT locations are named `RDT_F/...`), plus
   `package_id != False` and `quantity > 0`. Measured: 397 rows, ~280 ms; the
   unfiltered company-wide variant is 2 331 rows / 264 products / ~1.1 s and must
   not be used.

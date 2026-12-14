@@ -10,12 +10,15 @@ import pandas as pd
 import numpy as np
 
 EXT_WH_WAREHOUSES = ('LGS', 'RDT')
+# Prefix match on the location's complete name, using the same warehouse prefixes
+# as extract_available_packages. No slash after the prefix: RDT locations are
+# named RDT_F/..., so 'RDT/%' would silently return nothing for RDT.
 EXT_WH_QUANT_DOMAIN = [
     ['quantity', '>', 0],
     ['package_id', '!=', False],
     '|',
-    ['location_id.complete_name', '=like', 'LGS/%'],
-    ['location_id.complete_name', '=like', 'RDT/%'],
+    ['location_id.complete_name', '=like', 'LGS%'],
+    ['location_id.complete_name', '=like', 'RDT%'],
 ]
 ORDERABLE_QUANT_FIELDS = ["id", "inventory_quantity", "location_id", "lot_id", "on_hand", "package_id", "product_id", "product_reference_code",
                           "quantity", "product_uom_id", "inventory_quantity_set", "warehouse_id"]

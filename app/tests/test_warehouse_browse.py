@@ -146,8 +146,8 @@ class GetExternalWarehousePackagesTest(unittest.TestCase):
             ['quantity', '>', 0],
             ['package_id', '!=', False],
             '|',
-            ['location_id.complete_name', '=like', 'LGS/%'],
-            ['location_id.complete_name', '=like', 'RDT/%'],
+            ['location_id.complete_name', '=like', 'LGS%'],
+            ['location_id.complete_name', '=like', 'RDT%'],
         ])
         for field in ('location_id', 'package_id', 'lot_id', 'product_uom_id'):
             self.assertIn(field, fields)

@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- Quant read domain (server-side, exact): `[['quantity','>',0], ['package_id','!=',False], '|', ['location_id.complete_name','=like','LGS/%'], ['location_id.complete_name','=like','RDT/%']]`. Never read company-wide quants.
+- Quant read domain (server-side, exact): `[['quantity','>',0], ['package_id','!=',False], '|', ['location_id.complete_name','=like','LGS%'], ['location_id.complete_name','=like','RDT%']]` (no slash after the prefix: RDT locations are named `RDT_F/...`, so `RDT/%` returns nothing for RDT). Never read company-wide quants.
 - Warehouse classification keeps the existing rule: a location whose display name starts with `LGS` / `RDT` belongs to that warehouse (`RDT_F/...` → `RDT`). Reuse `extract_available_packages`.
 - Supplier / code / category come from `InventoryService.get_masterdata()` merged on template id. No extra Odoo RPC. Unresolvable (archived/orphaned) variants are listed with blanks, never dropped, never raised.
 - The browse panel must work with no `report_data_` in session state; the coverage report, Excel export and sales chart are unchanged.
@@ -197,8 +197,8 @@ class GetExternalWarehousePackagesTest(unittest.TestCase):
             ['quantity', '>', 0],
             ['package_id', '!=', False],
             '|',
-            ['location_id.complete_name', '=like', 'LGS/%'],
-            ['location_id.complete_name', '=like', 'RDT/%'],
+            ['location_id.complete_name', '=like', 'LGS%'],
+            ['location_id.complete_name', '=like', 'RDT%'],
         ])
         for field in ('location_id', 'package_id', 'lot_id', 'product_uom_id'):
             self.assertIn(field, fields)
