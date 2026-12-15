@@ -124,6 +124,8 @@ class WarehousesPageTest(unittest.TestCase):
                               lambda self: MASTERDATA),
             mock.patch.object(InventoryService, 'get_external_warehouse_packages',
                               lambda self: [dict(PACKAGE)]),
+            mock.patch.object(InventoryService, 'get_s2_stock',
+                              lambda self, variant_ids: {900: 1234.0}),
         ]
         for name in ('set_page_config', 'title', 'write', 'caption', 'divider',
                      'subheader', 'success', 'error', 'warning', 'rerun', 'spinner',
@@ -146,6 +148,10 @@ class WarehousesPageTest(unittest.TestCase):
         self._load()
         keys = [kwargs.get('key', '') for _data, kwargs in self.st.dataframe_calls]
         self.assertTrue(any(key.startswith('browse_wh_') for key in keys))
+        data, _kwargs = self.st.dataframe_calls[-1]
+        self.assertIn('Stock S2', data.columns)
+        self.assertEqual(data.iloc[0]['Stock S2'], 1234.0)
+        self.assertNotIn('Qté totale', data.columns)
         infos = [str(info) for info in self.st.info_calls]
         self.assertFalse(any('Sélectionnez un ou plusieurs fournisseurs' in info
                              for info in infos))

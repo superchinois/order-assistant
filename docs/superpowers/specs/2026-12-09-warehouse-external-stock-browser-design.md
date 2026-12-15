@@ -118,8 +118,15 @@ Additive, no change to existing functions:
   `product_uom_id`.
 - `summarize_external_warehouse_products(packages, catalog)` (pure) — groups by
   `product_id` into one row per variant:
-  `variant_id`, `product_name`, `itemcode`, `supplier`, `categorie`,
+  `variant_id`, `tmpl_id`, `product_name`, `itemcode`, `supplier`, `categorie`,
   `package_count`, `lot_count`, `qty_lgs`, `qty_rdt`, `total_quantity`.
+- `compute_s2_stock(squants, template_of)` (pure) + `InventoryService.get_s2_stock(variant_ids)`
+  — S2 stock **per template**, using the coverage report's definition: quants at
+  an `s/s/2_` location count, negative quantities in internal warehouse `1` are
+  zeroed, unresolvable variants are ignored. One targeted `stock.quant` read for
+  the listed variants (`product_id in [...]` and `location_id.complete_name =like
+  "s/s/2_%"`), no company-wide scan; verified read-only against the report's `s2`
+  for all 48 stocked variants (0 mismatches).
   `catalog` is a `{template_id: {itemcode, supplier, categorie}}` map built from
   `get_masterdata()` (measured: 0.04 s for 3 234 active templates, no RPC — the
   Odoo cache is process-wide, so it is built on session start and stored in
@@ -162,7 +169,11 @@ Article à transférer :  (•) Stock entrepôt externe   ( ) Rapport de couvert
     both — checkbox/segmented control left to the builder).
   - `st.dataframe(rows, on_select="rerun", selection_mode="single-row",
     key="browse_wh", hide_index=True)` with columns: Article (name), Code,
-    Fournisseur, Catégorie, Colis, Lots, Qté LGS, Qté RDT, Qté totale.
+    Fournisseur, Catégorie, Stock S2, Colis, Lots, Qté LGS, Qté RDT.
+    `Stock S2` is the template-level S2 stock (blank when the product is
+    archived/unresolvable); the table is rendered with `reindex(columns=...)` so
+    a session holding rows cached before a column was added renders blank
+    instead of raising.
   - selecting a row opens the **package editor** for that variant below the
     table. The open item is pinned in `st.session_state` by `variant_id` and the
     package section header repeats the item code + name, so the operator always

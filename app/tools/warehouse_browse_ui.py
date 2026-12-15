@@ -10,22 +10,21 @@ DISPLAY_COLUMNS = {
     'itemcode': 'Code',
     'supplier': 'Fournisseur',
     'categorie': 'Catégorie',
+    's2': 'Stock S2',
     'package_count': 'Colis',
     'lot_count': 'Lots',
     'qty_lgs': 'Qté LGS',
     'qty_rdt': 'Qté RDT',
-    'total_quantity': 'Qté totale',
 }
 REFRESH_LABEL = '🔄 Rafraîchir'
 CLOSE_LABEL = "✖ Fermer l'article"
 
 
 def _display_frame(rows: Sequence[Mapping]) -> pd.DataFrame:
-    if rows:
-        frame = pd.DataFrame(list(rows))
-    else:
-        frame = pd.DataFrame(columns=list(DISPLAY_COLUMNS))
-    return frame.loc[:, list(DISPLAY_COLUMNS)].rename(columns=DISPLAY_COLUMNS)
+    # reindex, not loc: a session may still hold rows cached before a column
+    # was added, and a missing column must render blank instead of crashing.
+    frame = pd.DataFrame(list(rows)) if rows else pd.DataFrame()
+    return frame.reindex(columns=list(DISPLAY_COLUMNS)).rename(columns=DISPLAY_COLUMNS)
 
 
 def render_browse_panel(

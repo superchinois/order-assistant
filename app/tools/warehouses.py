@@ -97,12 +97,17 @@ if wh_mode == BROWSE_MODE:
     if "ext_wh_browse" not in st.session_state:
         inv_service = InventoryService(odoo_cache_browse)
         catalog = build_ext_wh_catalog(inv_service.get_masterdata())
-        st.session_state["ext_wh_catalog"] = catalog
-        st.session_state["ext_wh_browse"] = summarize_external_warehouse_products(
+        browse_rows = summarize_external_warehouse_products(
             inv_service.get_external_warehouse_packages(),
             catalog,
             template_of=lambda vid: (odoo_cache_browse.variants.by_id(vid) or {}).get('id'),
         )
+        s2_stock = inv_service.get_s2_stock([row['variant_id'] for row in browse_rows])
+        for row in browse_rows:
+            row['s2'] = (s2_stock.get(row['tmpl_id'], 0.0)
+                         if row['tmpl_id'] is not None else None)
+        st.session_state["ext_wh_catalog"] = catalog
+        st.session_state["ext_wh_browse"] = browse_rows
 
     def _refresh_browse():
         st.session_state.pop("ext_wh_browse", None)

@@ -148,7 +148,10 @@ The page has two item pickers, chosen with the **Article à transférer** select
   LGS/RDT, including items that never sold or did not sell in the last 7 days, which
   the coverage report (fed by the last-7-days sales) cannot show. One
   server-side-filtered `stock.quant` read feeds a table (code, name, supplier,
-  category, packages, lots, qty per warehouse). A search box (code or name) and an
+  category, S2 stock, packages, lots, qty per warehouse). The **Stock S2** column
+  is the item's template-level S2 stock, computed exactly like the coverage report
+  (`s/s/2_` locations, internal negative quants zeroed) from one extra targeted
+  read for the listed variants; it is refreshed with `ext_wh_browse`. A search box (code or name) and an
   LGS/RDT filter narrow it; `🔄 Rafraîchir` reloads Odoo stock. Selecting a row opens
   its package list below. The open item is pinned in session state: filtering,
   sorting or searching never swaps the packages on screen, and `✖ Fermer l'article`

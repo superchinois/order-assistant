@@ -9,6 +9,7 @@ import pandas as pd
 from data_connectors.inventory_service import (
     InventoryService,
     build_ext_wh_catalog,
+    compute_s2_stock,
     filter_external_warehouse_products,
     summarize_external_warehouse_products,
 )
@@ -68,6 +69,7 @@ class SummarizeExtWhTest(unittest.TestCase):
         self.assertEqual(lgs['itemcode'], '323045')
         self.assertEqual(lgs['supplier'], 'FRANSA')
         self.assertEqual(lgs['categorie'], 'SURGELES')
+        self.assertEqual(lgs['tmpl_id'], 900)
         self.assertEqual(lgs['package_count'], 3)
         self.assertEqual(lgs['lot_count'], 2)
         self.assertEqual(lgs['qty_lgs'], 432.0)
@@ -81,6 +83,7 @@ class SummarizeExtWhTest(unittest.TestCase):
         self.assertEqual(unknown['itemcode'], '')
         self.assertEqual(unknown['supplier'], '')
         self.assertEqual(unknown['categorie'], '')
+        self.assertIsNone(unknown['tmpl_id'])
         self.assertEqual(unknown['lot_count'], 0)
         self.assertEqual(unknown['qty_lgs'], 0.0)
         self.assertEqual(unknown['qty_rdt'], 5.0)
@@ -117,6 +120,31 @@ class FilterExtWhTest(unittest.TestCase):
         self.assertEqual(len(filter_external_warehouse_products(self.rows, '')), 2)
 
 
+class ComputeS2StockTest(unittest.TestCase):
+    QUANTS = [
+        {'product_id': [500], 'location_id': [28, 's/s/2_/Froid'],
+         'quantity': 100.0, 'warehouse_id': [1, 'SIS']},
+        {'product_id': [500], 'location_id': [29, 's/s/2_/Stock'],
+         'quantity': 50.0, 'warehouse_id': [1, 'SIS']},
+        {'product_id': [500], 'location_id': [30, 's/s/2_/Froid'],
+         'quantity': -20.0, 'warehouse_id': [1, 'SIS']},
+        {'product_id': [500], 'location_id': [28, 'LGS/Stock'],
+         'quantity': 999.0, 'warehouse_id': [1, 'SIS']},
+        {'product_id': [600], 'location_id': [28, 's/s/2_/Froid'],
+         'quantity': 5.0, 'warehouse_id': [1, 'SIS']},
+        {'product_id': [700], 'location_id': [28, 's/s/2_/Froid'],
+         'quantity': -7.0, 'warehouse_id': [2, 'other']},
+    ]
+
+    def test_sums_s2_locations_per_template_and_zeroes_internal_negatives(self):
+        templates = {500: 900, 700: 901}
+        totals = compute_s2_stock(self.QUANTS, lambda vid: templates.get(vid))
+        self.assertEqual(totals, {900: 150.0, 901: -7.0})
+
+    def test_empty_quants(self):
+        self.assertEqual(compute_s2_stock([], lambda vid: 900), {})
+
+
 class RecordingApi:
     def __init__(self, rows):
         self.rows = rows
@@ -127,9 +155,15 @@ class RecordingApi:
         return self.rows
 
 
+class FakeVariants:
+    def by_id(self, variant_id):
+        return {'id': 900} if variant_id == 500 else None
+
+
 class FakeCache:
     def __init__(self, rows):
         self._api = RecordingApi(rows)
+        self.variants = FakeVariants()
 
 
 class GetExternalWarehousePackagesTest(unittest.TestCase):
@@ -153,6 +187,25 @@ class GetExternalWarehousePackagesTest(unittest.TestCase):
             self.assertIn(field, fields)
         self.assertEqual(packages[0]['warehouse'], 'LGS')
         self.assertEqual(packages[0]['quant_id'], 1)
+
+    def test_s2_stock_read_is_filtered_on_the_s2_locations(self):
+        rows = [{'id': 1, 'product_id': [500, 'P'], 'location_id': [28, 's/s/2_/Froid'],
+                 'quantity': 120.0, 'warehouse_id': [1, 'SIS']}]
+        service = InventoryService(FakeCache(rows))
+        totals = service.get_s2_stock([500])
+        self.assertEqual(totals, {900: 120.0})
+        model, domain, fields = service.odoo_api.calls[0]
+        self.assertEqual(model, 'stock.quant')
+        self.assertEqual(domain, [
+            ['product_id', 'in', [500]],
+            ['location_id.complete_name', '=like', 's/s/2_%'],
+        ])
+        self.assertIn('warehouse_id', fields)
+
+    def test_s2_stock_without_variants_does_not_query(self):
+        service = InventoryService(FakeCache([]))
+        self.assertEqual(service.get_s2_stock([]), {})
+        self.assertEqual(service.odoo_api.calls, [])
 
     def test_rdt_f_location_is_classified_as_rdt(self):
         rows = [{'id': 2, 'product_id': [500, 'P'], 'package_id': [502, 'PACK-502'],
@@ -284,10 +337,11 @@ class BrowsePanelTest(_PanelTestCase):
     ROWS = [
         {'variant_id': 500, 'product_name': '[323045] FRITE 517', 'itemcode': '323045',
          'supplier': 'FRANSA', 'categorie': 'SURGELES', 'package_count': 3,
-         'lot_count': 2, 'qty_lgs': 432.0, 'qty_rdt': 10.0, 'total_quantity': 442.0},
+         'lot_count': 2, 'qty_lgs': 432.0, 'qty_rdt': 10.0, 's2': 1234.0,
+         'total_quantity': 442.0},
         {'variant_id': 600, 'product_name': '[324070] FILET DE POULET', 'itemcode': '324070',
          'supplier': '', 'categorie': '', 'package_count': 1, 'lot_count': 0,
-         'qty_lgs': 0.0, 'qty_rdt': 5.0, 'total_quantity': 5.0},
+         'qty_lgs': 0.0, 'qty_rdt': 5.0, 's2': None, 'total_quantity': 5.0},
     ]
 
     def setUp(self):
@@ -303,6 +357,9 @@ class BrowsePanelTest(_PanelTestCase):
         self.assertEqual(self.state['wh_browse_item'], 500)
         data, kwargs = self.fake.dataframe_calls[-1]
         self.assertEqual(len(data), 1)
+        self.assertIn('Stock S2', data.columns)
+        self.assertEqual(data.iloc[0]['Stock S2'], 1234.0)
+        self.assertNotIn('Qté totale', data.columns)
         self.assertTrue(kwargs['key'].startswith('browse_wh_'))
         self.assertEqual(kwargs['selection_mode'], 'single-row')
         self.assertEqual(kwargs['on_select'], 'rerun')
@@ -340,6 +397,14 @@ class BrowsePanelTest(_PanelTestCase):
     def test_no_selection_opens_nothing(self):
         self.fake.selection = []
         self.assertIsNone(self.ui.render_browse_panel(self.ROWS, self.state, on_refresh=lambda: None))
+
+    def test_rows_cached_before_the_s2_column_still_render(self):
+        rows = [{'variant_id': 500, 'product_name': 'X', 'itemcode': '',
+                 'supplier': '', 'categorie': '', 'package_count': 1,
+                 'lot_count': 0, 'qty_lgs': 1.0, 'qty_rdt': 0.0}]
+        self.ui.render_browse_panel(rows, self.state, on_refresh=lambda: None)
+        data, _kwargs = self.fake.dataframe_calls[-1]
+        self.assertIn('Stock S2', data.columns)
 
     def test_empty_filter_shows_an_info_and_an_empty_table(self):
         self.fake.text_input_value = 'zzz'

@@ -226,6 +226,7 @@ def summarize_external_warehouse_products(
         info = catalog.get(template_id) or {}
         rows.append({
             'variant_id': variant_id,
+            'tmpl_id': template_id,
             'product_name': row['product_name'],
             'itemcode': info.get('itemcode', ''),
             'supplier': info.get('supplier', ''),
@@ -238,6 +239,39 @@ def summarize_external_warehouse_products(
         })
 
     return sorted(rows, key=lambda r: (r['supplier'] or '\uffff', r['itemcode'], r['product_name']))
+
+
+def compute_s2_stock(squants: Sequence[Mapping], template_of: Callable[[int], int | None]) -> dict[int, float]:
+    """S2 stock per template id, using the coverage report's definition.
+
+    Quants located at an ``s/s/2_`` location count; negative quantities in the
+    internal warehouse (id 1) are zeroed, mirroring
+    ``InventoryService.get_current_stocks``. Variants without a resolvable
+    template (archived/orphaned products) are ignored rather than raising.
+    """
+    totals = {}
+    for quant in squants:
+        location = quant.get('location_id')
+        location_name = location[1] if isinstance(location, (list, tuple)) and len(location) > 1 else ''
+        if not location_name.startswith('s/s/2_'):
+            continue
+        quantity = float(quant.get('quantity') or 0.0)
+        warehouse = quant.get('warehouse_id')
+        warehouse_id = warehouse[0] if isinstance(warehouse, (list, tuple)) and warehouse else warehouse
+        if quantity < 0 and warehouse_id == 1:
+            continue
+        product = quant.get('product_id')
+        variant_id = product[0] if isinstance(product, (list, tuple)) and product else product
+        if variant_id is None:
+            continue
+        try:
+            template_id = template_of(int(variant_id))
+        except Exception:
+            template_id = None
+        if template_id is None:
+            continue
+        totals[template_id] = totals.get(template_id, 0.0) + quantity
+    return totals
 
 
 def filter_external_warehouse_products(
@@ -312,6 +346,20 @@ class InventoryService:
             domain.append(('product_id', '=', variant_id))
         squants = self.odoo_api.extract_from_odoo("stock.quant", domain, sq_fields)
         return extract_available_packages(squants, target_warehouses=target_warehouses, variant_id=variant_id, excluded_package_ids=excluded_package_ids)
+
+    def get_s2_stock(self, variant_ids: Sequence[int]) -> dict[int, float]:
+        """S2 stock per template for the given variants (one targeted read)."""
+        ids = list(variant_ids)
+        if not ids:
+            return {}
+        squants = self.odoo_api.extract_from_odoo("stock.quant", [
+            ['product_id', 'in', ids],
+            ['location_id.complete_name', '=like', 's/s/2_%'],
+        ], ORDERABLE_QUANT_FIELDS)
+        return compute_s2_stock(
+            squants,
+            lambda variant_id: (self.odoo_cache.variants.by_id(variant_id) or {}).get('id'),
+        )
 
     def get_external_warehouse_packages(self) -> list[dict]:
         """Every packaged quant currently in LGS/RDT, regardless of sales history."""
